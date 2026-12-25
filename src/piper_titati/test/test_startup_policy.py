@@ -45,7 +45,7 @@ def test_launch_requires_explicit_and_exclusive_hardware_paths(monkeypatch, tmp_
     parameters = control['parameters'][-1]
     assert parameters['control_enabled'] is True
     assert parameters['auto_enable_on_mode'] is False
-    assert str(parameters['control_backend']) == 'move_j'
+    assert str(parameters['control_backend']) == 'mit'
     assert str(parameters['move_j_planner']) == 'direct'
     assert str(parameters['speed_percent']) == '80'
     assert str(parameters['enable_timeout']) == '15.0'
@@ -130,6 +130,41 @@ def test_ruckig_planner_requires_move_j_without_trajectory_before_sdk(monkeypatc
         piper_end_pose_node.PiperEndPoseNode()
     sdk.assert_not_called()
 
+    # MIT backend allows Ruckig planners, rejects trajectory_action, validates gains/model.
+    sdk = make_planner_node_init(monkeypatch, {
+        'control_enabled': True,
+        'control_backend': 'mit',
+        'trajectory_action': '/joint_trajectory',
+    })
+    with pytest.raises(ValueError, match='trajectory_action'):
+        piper_end_pose_node.PiperEndPoseNode()
+    sdk.assert_not_called()
+
+    for bad_overrides, pattern in (
+        ({'mit_kp': [-1.0] * 6}, 'mit_kp'),
+        ({'mit_kd': [6.0] * 6}, 'mit_kd'),
+        ({'mit_gravity_scale': 1.5}, 'mit_gravity_scale'),
+        ({'mit_torque_signs': [1.0, 2.0, 1.0, 1.0, 1.0, 1.0]}, 'mit_torque_signs'),
+    ):
+        sdk = make_planner_node_init(monkeypatch, {
+            'control_enabled': True,
+            'control_backend': 'mit',
+            **bad_overrides,
+        })
+        with pytest.raises(ValueError, match=pattern):
+            piper_end_pose_node.PiperEndPoseNode()
+        sdk.assert_not_called()
+
+    sdk = make_planner_node_init(monkeypatch, {
+        'control_enabled': True,
+        'control_backend': 'mit',
+        'move_j_planner': 'ruckig_position',
+        'speed_percent': 101,
+    })
+    with pytest.raises(ValueError, match='speed_percent'):
+        piper_end_pose_node.PiperEndPoseNode()
+    sdk.assert_not_called()
+
 
 def test_direct_control_is_disallowed_before_sdk_construction(monkeypatch):
     sdk = Mock()
@@ -182,9 +217,9 @@ def test_ready_pose_config_and_validation_before_sdk(monkeypatch):
     assert end_params['move_j_ready_joints_deg'] == [
         0.0, 3.0, -5.0, 0.0, 2.0, 0.0,
     ]
-    assert end_params['command_rate'] == 100.0
+    assert end_params['command_rate'] == 200.0
     assert end_params['state_rate'] == 100.0
-    assert joy_params['rate'] == 100.0
+    assert joy_params['rate'] == 200.0
     assert joy_params['tracking_lead'] < end_params['max_tracking_mm']
 
     for bad_pose in (

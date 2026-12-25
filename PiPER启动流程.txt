@@ -1,7 +1,7 @@
-PiPER B 组（pyAgxArm）键盘遥控
+PiPER B 组（pyAgxArm）键盘遥控与参数切换流程
 
 启动前：B 组已取消 XYZ 相对行程限制，确认机械臂固定、回零和遥操范围无遮挡、急停可用。不要同时运行 A/B 组或其他控制程序。
-注意：平滑改进仅通过离线测试，未解决 0x3A* 故障。若再次报错，停止操作，确认现场安全，不要直接重新进档。
+注意：默认已切换为 MIT + 重力补偿（已加 0.03° 抗抖死区、较低 kd 与静止 0.5s 后自动降噪降温待机）；长时间悬停测试建议间隙按 x 退档散热，或一键切换 MOVE_J（J5 温升最低）。若报 0x3A* 故障，停止操作，确认现场安全，不要直接重新进档。
 
 1. 检查 CAN（重启、拔插 USB-CAN 或报 Network is down 后先查）
 ip -details -statistics link show can0
@@ -15,16 +15,43 @@ ip -details -statistics link show can0
 candump -n 20 can0
 确认有 2A1～2A7 标准反馈。无数据按 Ctrl+C 退出；反馈缺失或仅有 3A* 时不要启动控制。
 
-2. 终端 1：低速 MOVE_J + Ruckig Position（对照原方式可将 ruckig_position 改为 ruckig_velocity 或 direct）
+2. 终端 1：启动控制节点（直接读取源码 teleop.yaml，改参数后重启即可生效，免重新编译）
+
+2a) 默认启动：MIT + 重力补偿 + Ruckig Position（1.5x 巡航速度，已预配 500g 夹爪 + Okulo C1 相机）
 cd ~/piper_tita_pyagxarm
 source /opt/ros/humble/setup.bash
 source install/local_setup.bash
 ros2 launch piper_titati piper.launch.py \
+  params_file:=$HOME/piper_tita_pyagxarm/src/piper_titati/config/teleop.yaml \
+  start_hardware:=true enable_teleop:=true auto_enable_on_mode:=true \
+  control_backend:=mit move_j_planner:=ruckig_position \
+  speed_percent:=20 enable_timeout:=15.0
+
+2b) 按需一键切换：MOVE_J + Ruckig Position（固件内闭环，J5 温升最低、换重物无需改负载参数）
+cd ~/piper_tita_pyagxarm
+source /opt/ros/humble/setup.bash
+source install/local_setup.bash
+ros2 launch piper_titati piper.launch.py \
+  params_file:=$HOME/piper_tita_pyagxarm/src/piper_titati/config/teleop.yaml \
   start_hardware:=true enable_teleop:=true auto_enable_on_mode:=true \
   control_backend:=move_j move_j_planner:=ruckig_position \
-  speed_percent:=40 enable_timeout:=15.0
+  speed_percent:=30 enable_timeout:=15.0
 
-3. 终端 2：键盘控制（只运行一个发布器）
+（对照原方式可将 ruckig_position 改为 ruckig_velocity 或 direct；若只用内置安装配置，可省去 params_file:= 这一行，但改参后需重新 colcon build --packages-select piper_titati。）
+
+3. 快速编辑参数（直接修改 ~/piper_tita_pyagxarm/src/piper_titati/config/teleop.yaml，重启终端 1 立即生效）
+- 调整体速度：改 piper_joy_pose_node 下的 speeds（当前 [150, 150, 150, 30]，1.5x 基准）以及 accelerations / jerks；
+  或直接改终端 2 的 --strength（如 0.3 → 0.45）。
+- 切换 MIT 负载 preset（仅 control_backend:=mit 生效）：
+  · 裸臂：mit_include_gripper: false，mit_payload_mass_kg: 0.0
+  · 裸臂 + 500g 官方夹爪：mit_include_gripper: true，mit_payload_mass_kg: 0.0
+  · 500g 夹爪 + Okulo C1 相机（当前默认）：mit_include_gripper: true，mit_payload_mass_kg: 0.42，
+    mit_payload_com_up_m: 0.0643，mit_payload_com_axial_m: 0.055，mit_payload_com_lateral_m: -0.0107
+- 进一步降噪/降温微调（仅 MIT）：当前已启用 200 Hz 细化插补与低噪 mit_kd=[0.5,0.5,0.5,0.5,0.8,0.5]，如需再微调可改 mit_kd 或 mit_idle_kd_scale（当前 0.45）。
+- 可选只读标定（更换新相机/新支架时，在 MOVE_J 运行的同时另开终端采集 6~8 个静止点）：
+  ros2 run piper_titati piper_gravity_calibrator --can can0 --stage camera
+
+4. 终端 2：键盘控制（只运行一个发布器）
 cd ~/piper_tita_pyagxarm
 source /opt/ros/humble/setup.bash
 source install/local_setup.bash
@@ -33,15 +60,17 @@ python3 tools/keyboard_joy_bridge.py --mode hold --strength 0.3
 # 或 A/B 通用终端点动（二选一）
 python3 tools/keyboard_joy_bridge.py --mode pulse --pulse 0.15 --strength 0.3
 
-4. 操作与退出
-按 m 会自动使能并实际运动回零，随后小幅抬升到就绪姿态（默认 [0, 3, -5, 0, 2, 0]°，约零位上方 +23.4 mm），确认上方无遮挡。保持方向键松开，等终端 1 提示 Ready pose reached; teleoperation ready 后再点动（若将 move_j_ready_joints_deg 设为全零则提示 Zero homing complete; teleoperation ready）。
+5. 操作与退出
+按 m 会自动使能并实际运动回零，随后小幅抬升到就绪姿态（默认 [0, 3, -5, 0, 2, 0]°，约零位上方 +23.4 mm），确认上方无遮挡。保持方向键松开：
+- MOVE_J 等终端 1 提示 Ready pose reached; teleoperation ready 后再操作；
+- MIT 等终端 1 提示 MIT settled (...) 后再操作（切入 MIT 前会自动校验静态力矩符号并在 0.8s 内缓升稳态，漂移超 5° 自动锁定）。
 hold：先按 Shift 再按住一个方向，松开任一键释放输入。空格或多方向冲突后应全部松开再按。窗口失焦会退档；勿直接重新按 m。
 w/s：±X    a/d：±Y    q/e：±Z    c/z：±RZ
 若提示 J2 motion paused：松开方向键并按空格，等 J2 feedback recovered 后再点动。若提示 Teleop locked，停止测试并检查零位，不要反复进档。
 松开全部按键并按空格 → 确认停稳 → x 退档 → hold 按 Esc（点动按 Ctrl+C）→ 终端 1 按 Ctrl+C。
 松杆、退档和退出程序都不等于急停或失能。异常运动时立即按现场急停流程处理。
 
-5. 仅遇 3A 异常时手动恢复（不是启动步骤）
+6. 仅遇 3A 异常时手动恢复（不是启动步骤）
 先退出所有控制和键盘程序。失能可能坠落！可靠支撑机械臂及负载，确认周围无人、急停可用、can0 仅连接目标 PiPER。
 cd ~/piper_tita_pyagxarm
 source /opt/ros/humble/setup.bash

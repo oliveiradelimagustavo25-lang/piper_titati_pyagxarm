@@ -363,3 +363,246 @@ def test_homing_fault_latches_and_stops(receiver, bus, fault):
     bus.sample()
     n.enable_tick()
     assert n.teleop_state is node.TeleopState.FAULT and not bus.frames
+
+
+def test_mit_gravity_model_physics_gripper_and_payload_fitter():
+    from piper_titati.gravity_model import (
+        PiperGravityModel,
+        check_gravity_sign_agreement,
+        fit_payload_from_samples,
+    )
+    from piper_titati.piper_gravity_calibrator import (
+        analyze_stage,
+        decode_calibration_frame,
+        format_report,
+    )
+
+    bare = PiperGravityModel(payload_mass_kg=0.0, scale=1.0, include_gripper=False)
+    gripper = PiperGravityModel(payload_mass_kg=0.0, scale=1.0, include_gripper=True)
+    full = PiperGravityModel(
+        payload_mass_kg=0.6, com_up_m=0.090, com_axial_m=0.010,
+        scale=1.0, include_gripper=True)
+    q = [0.0, 3.0, -5.0, 0.0, 2.0, 0.0]
+    t_bare = bare.raw_torques_deg(q)
+    t_grip = gripper.raw_torques_deg(q)
+    t_full = full.raw_torques_deg(q)
+    assert abs(t_full[0]) < 1e-6 and abs(t_full[5]) < 1e-3
+    assert t_grip[4] < t_bare[4] - 0.5
+    assert t_full[4] < t_grip[4] - 0.4
+    assert full.torques_deg(q, ramp=0.0) == [0.0] * 6
+    assert PiperGravityModel(scale=0.0).torques_deg(q) == [0.0] * 6
+
+    scaled = PiperGravityModel(
+        payload_mass_kg=0.0, scale=1.0,
+        joint_scales=(0.25, 0.25, 0.25, 1.0, 1.0, 1.0))
+    t_scaled = scaled.torques_deg(q)
+    assert math.isclose(t_scaled[1], 0.25 * t_bare[1], abs_tol=1e-6)
+    assert math.isclose(t_scaled[4], t_bare[4], abs_tol=1e-6)
+
+    check_gravity_sign_agreement(t_full, full.torques_deg(q))
+    with pytest.raises(RuntimeError, match='J5'):
+        bad = list(t_full)
+        bad[4] = -bad[4]
+        check_gravity_sign_agreement(bad, full.torques_deg(q))
+
+    # Linear least-squares payload fit recovers exact mass and 3D CoM from static poses.
+    truth = PiperGravityModel(
+        include_gripper=True, payload_mass_kg=0.65,
+        com_up_m=0.092, com_axial_m=0.015, com_lateral_m=-0.005, scale=1.0)
+    poses = [
+        [0.0, 3.0, -5.0, 0.0, 2.0, 0.0],
+        [0.0, 25.0, -35.0, 0.0, 15.0, 0.0],
+        [0.0, 45.0, -60.0, 0.0, -20.0, 0.0],
+        [0.0, 15.0, -45.0, 30.0, 10.0, 35.0],
+        [0.0, 30.0, -50.0, -35.0, -15.0, -40.0],
+        [0.0, 60.0, -80.0, 20.0, 30.0, 60.0],
+    ]
+    samples = [{'joints_deg': p, 'measured_nm': truth.raw_torques_deg(p)} for p in poses]
+    fit = fit_payload_from_samples(samples, include_gripper=True, ridge=1e-9)
+    assert math.isclose(fit['payload_mass_kg'], 0.65, abs_tol=1e-3)
+    assert math.isclose(fit['com_up_m'], 0.092, abs_tol=1e-3)
+    assert math.isclose(fit['com_axial_m'], 0.015, abs_tol=1e-3)
+    assert math.isclose(fit['com_lateral_m'], -0.005, abs_tol=1e-3)
+    assert max(fit['after_metrics']['rmse_nm']) < 1e-3
+
+    # Passive calibrator decoder and report formatting work offline.
+    assert decode_calibration_frame(0x2A5, struct.pack('>ii', 0, 3000)) == ('joints', 0, 0.0, 3.0)
+    motor = decode_calibration_frame(0x255, struct.pack('>hhi', 0, -1000, 0))
+    assert motor[0] == 'motor' and motor[1] == 4 and motor[4] < -0.7
+    report = analyze_stage('camera', samples, include_gripper=True)
+    text = format_report(report)
+    assert 'mit_include_gripper: true' in text and 'mit_payload_mass_kg:' in text
+
+
+def test_mit_adapter_wire_encoding_and_high_spd_feedback(bus):
+    bus.sdk.MotionCtrl_2(1, 0x06, 0, 0xAD, 0, 0)
+    assert bus.frames[-1] == (0x151, bytes([1, 6, 0, 0xAD, 0, 0, 0, 0]))
+    bus.frames.clear()
+
+    bus.sdk.MitCtrl(
+        (0, 3_000, -5_000, 0, 2_000, 0),
+        [0.0] * 6,
+        [10.0] * 6,
+        [0.8] * 6,
+        [0.0, 2.4, -4.1, 0.0, -0.7, 0.0],
+    )
+    assert bus.ids() == [0x15A, 0x15B, 0x15C, 0x15D, 0x15E, 0x15F]
+    assert all(len(data) == 8 for _, data in bus.frames)
+
+    with pytest.raises(ValueError):
+        bus.sdk.MitCtrl(
+            (0, 0, 0, 0, 0, 121_000), [0.0] * 6, [10.0] * 6, [0.8] * 6, [0.0] * 6)
+
+    # Feed high-speed motor torque frames 0x251..0x256.
+    for j, current_ma in enumerate((0, 600, -1000, 0, -900, 0), 1):
+        bus.feed(0x250 + j, struct.pack('>hhi', 0, current_ma, 0))
+    hs = bus.sdk.GetArmHighSpdInfoMsgs()
+    assert hs.motor_2.torque > 0.0
+    assert hs.motor_3.torque < 0.0
+    assert hs.motor_5.torque < 0.0
+
+
+def test_mit_backend_sign_guard_ramp_watchdog_and_streaming(receiver, bus):
+    from piper_titati.gravity_model import PiperGravityModel
+
+    ready_deg = [0.0, 3.0, -5.0, 0.0, 2.0, 0.0]
+    ready_mdeg = (0, 3_000, -5_000, 0, 2_000, 0)
+    n = receiver
+    n.control_backend = 'mit'
+    n.move_j_ready_joints_deg = ready_deg
+    n.mit_kp = list(node.DEFAULT_MIT_KP)
+    n.mit_kd = list(node.DEFAULT_MIT_KD)
+    n.mit_ki = list(node.DEFAULT_MIT_KI)
+    n.mit_integral_limit_nm = list(node.DEFAULT_MIT_INTEGRAL_LIMIT_NM)
+    n.mit_pos_ki = list(node.DEFAULT_MIT_POS_KI)
+    n.mit_pos_trim_limit_deg = list(node.DEFAULT_MIT_POS_TRIM_LIMIT_DEG)
+    n.mit_ramp_duration_s = 0.5
+    n.mit_max_entry_drift_deg = 5.0
+    n.gravity_model = PiperGravityModel(
+        include_gripper=True, payload_mass_kg=0.45,
+        com_up_m=0.0643, com_axial_m=0.055, com_lateral_m=-0.0107,
+        scale=1.0, joint_scales=node.DEFAULT_MIT_JOINT_TORQUE_SCALES,
+        max_torque_nm=node.DEFAULT_MIT_MAX_TORQUE_NM)
+    n.mit_hold_command = None
+    n.mit_sign_verified = False
+    n.mit_entry_started = None
+    n.mit_integral_torque = [0.0] * 6
+    n.mit_pos_trim_deg = [0.0] * 6
+    n.mit_integral_time = None
+
+    def feed_high_spd(currents_ma):
+        for j, ma in enumerate(currents_ma, 1):
+            bus.feed(0x250 + j, struct.pack('>hhi', 0, ma, 0))
+
+    # Wrong sign on J5 (+900 mA while model expects negative torque) must latch FAULT before 0x151 MIT.
+    n.teleop_state = node.TeleopState.HOMING
+    n.homing_phase = 'mit_setup'
+    n.homing_started = 0.0
+    bus.sample(joints=ready_mdeg, mode=1)
+    feed_high_spd((0, 600, -1000, 0, +900, 0))
+    bus.frames.clear()
+    n.send_command()
+    assert n.teleop_state is node.TeleopState.FAULT
+    assert not bus.frames
+
+    # Matching signs switch to MOVE_MIT (0x06, 0xAD), enter mit_settle ramp, then READY.
+    n.teleop_state = node.TeleopState.HOMING
+    n.mode_armed = True
+    n.homing_phase = 'mit_setup'
+    n.mit_sign_verified = False
+    n.homing_started = 0.0
+    n.last_move_j_refresh = float('-inf')
+    bus.clock = 0.10
+    n.mode_joy_time = bus.clock
+    bus.sample(joints=ready_mdeg, mode=1)
+    feed_high_spd((0, 600, -1000, 0, -900, 0))
+    n.send_command()
+    assert n.teleop_state is node.TeleopState.HOMING and n.mit_sign_verified
+    assert bus.frames[-1] == (0x151, bytes([1, 6, 0, 0xAD, 0, 1, 0, 0]))
+
+    # Mode confirmed -> enters mit_settle with ramp=0.0 first.
+    bus.frames.clear()
+    bus.clock = 0.12
+    n.mode_joy_time = bus.clock
+    bus.sample(joints=ready_mdeg, mode=6)
+    feed_high_spd((0, 600, -1000, 0, -900, 0))
+    n.send_command()
+    assert n.teleop_state is node.TeleopState.HOMING and n.homing_phase == 'mit_settle'
+    assert n.mit_hold_command == list(ready_mdeg)
+    assert bus.ids() == [0x15A, 0x15B, 0x15C, 0x15D, 0x15E, 0x15F]
+
+    # Mid-ramp stays in mit_settle.
+    bus.frames.clear()
+    bus.clock = 0.35
+    n.mode_joy_time = bus.clock
+    bus.sample(joints=ready_mdeg, mode=6)
+    feed_high_spd((0, 600, -1000, 0, -900, 0))
+    n.send_command()
+    assert n.teleop_state is node.TeleopState.HOMING and n.homing_phase == 'mit_settle'
+
+    # Ramp complete -> READY.
+    bus.frames.clear()
+    bus.clock = 0.65
+    n.mode_joy_time = bus.clock
+    bus.sample(joints=ready_mdeg, mode=6)
+    feed_high_spd((0, 600, -1000, 0, -900, 0))
+    n.send_command()
+    assert n.teleop_state is node.TeleopState.READY
+    assert bus.ids() == [0x15A, 0x15B, 0x15C, 0x15D, 0x15E, 0x15F]
+
+    # Excessive drift during idle hold latches FAULT immediately without sending new MIT frames.
+    bus.frames.clear()
+    bus.clock = 0.67
+    n.mode_joy_time = bus.clock
+    bus.sample(joints=(0, 3_000, -5_000, 0, 7_500, 0), mode=6)
+    n.send_command()
+    assert n.teleop_state is node.TeleopState.FAULT
+    assert not bus.frames
+
+    # Active teleop target streams 0x15A..0x15F without redundant 0x151.
+    n.teleop_state = node.TeleopState.READY
+    n.mode_armed = True
+    n.teleop_blocked = False
+    pose = tuple(round(v * 1000) for v in node.fk_pose(n.fk, ready_deg))
+    n.target = list(pose)
+    n.target[0] += 100
+    bus.frames.clear()
+    bus.clock = 0.80
+    n.mode_joy_time = n.last_target_time = bus.clock
+    bus.sample(joints=ready_mdeg, pose=pose, mode=6)
+    n.send_command()
+    assert n.teleop_state is node.TeleopState.READY
+    assert bus.ids() == [0x15A, 0x15B, 0x15C, 0x15D, 0x15E, 0x15F]
+
+    # Outer-loop position integral trim respects deadband, clamps, and hands off bumplessly.
+    n.mit_pos_deadband_deg = 0.03
+    n.mit_idle_kp_scale = 0.7
+    n.mit_idle_kd_scale = 0.5
+    n.reset_mit_integral()
+    base = n.gravity_model.torques_deg(ready_deg)
+    p0, t0 = n.compute_mit_command(ready_deg, [0.0, 2.98, -5.0, 0.0, 2.0, 0.0], now=1.0)
+    assert p0 == list(ready_mdeg) and t0 == base
+    # Error <= 0.03 deg inside deadband does not hunt or change p_trim.
+    n.compute_mit_command(ready_deg, [0.0, 2.98, -5.0, 0.0, 2.0, 0.0], now=1.05)
+    assert n.mit_pos_trim_deg == [0.0] * 6
+    for step in range(1, 60):
+        p_cur, _ = n.compute_mit_command(
+            ready_deg, [0.0, 2.0, -5.0, 0.0, 2.0, 0.0], now=1.05 + 0.05 * step)
+    assert math.isclose(n.mit_pos_trim_deg[1], n.mit_pos_trim_limit_deg[1], abs_tol=1e-6)
+    assert p_cur[1] == ready_mdeg[1] + int(round(n.mit_pos_trim_limit_deg[1] * 1000))
+    # Idle hold smoothly relaxes kp/kd after 0.5s standby and restores immediately on motion.
+    kp_a, kd_a = n.mit_gains_for_hold(now=10.0, idle=True)
+    assert kp_a == n.mit_kp and kd_a == n.mit_kd
+    kp_b, kd_b = n.mit_gains_for_hold(now=11.1, idle=True)
+    assert math.isclose(kp_b[4], n.mit_kp[4] * 0.7, abs_tol=1e-6)
+    assert math.isclose(kd_b[4], n.mit_kd[4] * 0.5, abs_tol=1e-6)
+    kp_c, kd_c = n.mit_gains_for_hold(now=11.2, idle=False)
+    assert kp_c == n.mit_kp and kd_c == n.mit_kd
+    # Bumpless handoff preserves exact p_des across a tap rebase (independent of kp/gear ratio).
+    n.reset_mit_integral()
+    n.mit_pos_trim_deg[1] = 0.25
+    n.bumpless_mit_handoff((0, 3_000, -5_000, 0, 2_000, 0), (0, 2_600, -4_700, 0, 2_000, 0))
+    assert math.isclose(n.mit_pos_trim_deg[1], 0.65, abs_tol=1e-6)
+    assert math.isclose(n.mit_pos_trim_deg[2], -0.30, abs_tol=1e-6)
+    n.leave_teleop()
+    assert n.mit_pos_trim_deg == [0.0] * 6 and n.mit_integral_torque == [0.0] * 6

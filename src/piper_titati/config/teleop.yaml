@@ -1,26 +1,27 @@
-# Baseline parameters migrated from piper_test. The launch controls startup and
-# auto-enable separately. Receiver/joy mode mappings must continue to agree.
+# PiPER B 组遥操配置文件（日常默认 mit + 重力补偿，支持命令行一键切 control_backend:=move_j）
+# 快速改参生效：启动命令传入 params_file:=$HOME/piper_tita_pyagxarm/src/piper_titati/config/teleop.yaml
+# 时，直接改本文件后重启 launch 即可生效（免重新 colcon build）；否则需重新 colcon build。
 piper_can_observer:
   ros__parameters:
     can_name: can0
 piper_end_pose_node:
   ros__parameters:
     can_name: can0
-    control_backend: move_j  # move_j: local IK; move_p: official controller IK
-    # MOVE_J only: direct preserves the original path; ruckig_velocity selects
+    control_backend: mit  # 日常默认 mit（重力补偿 + 低噪待机）；按需命令行切 control_backend:=move_j
+    # MOVE_J / MIT: direct preserves the original path; ruckig_velocity selects
     # the Ruckig Velocity online joint planner; ruckig_position selects Ruckig
     # Position with continuous reference IK for smoother streaming teleop.
     move_j_planner: direct
     ruckig_synchronization: time  # time, time_if_necessary, phase, or none
-    # 100 Hz finer micro-steps + ~2x cruise speed; J5 keeps softer accel/jerk
-    # for the top-heavy cantilevered payload.
-    ruckig_max_velocity_deg_s: [25.0, 25.0, 25.0, 22.0, 22.0, 22.0]
-    ruckig_max_acceleration_deg_s2: [55.0, 55.0, 55.0, 40.0, 30.0, 40.0]
-    ruckig_max_jerk_deg_s3: [150.0, 150.0, 150.0, 110.0, 75.0, 110.0]
-    max_tracking_mm: 6.0
-    max_tracking_deg: 6.0
+    # 200 Hz fine micro-steps (5 ms) to suppress 100 Hz MIT staircase buzz + 1.5x cruise speed;
+    # J5 keeps softer accel/jerk for the cantilevered gripper + camera payload.
+    ruckig_max_velocity_deg_s: [37.5, 37.5, 37.5, 33.0, 33.0, 33.0]
+    ruckig_max_acceleration_deg_s2: [82.5, 82.5, 82.5, 60.0, 45.0, 60.0]
+    ruckig_max_jerk_deg_s3: [225.0, 225.0, 225.0, 165.0, 112.5, 165.0]
+    max_tracking_mm: 8.5
+    max_tracking_deg: 8.5
     max_joint_step_deg: 0.5
-    max_joint_lead_deg: 2.5
+    max_joint_lead_deg: 3.5
     max_joint_accel_deg_s2: 160.0
     max_step_mm: 2.5
     max_rotation_deg: 1.0
@@ -32,7 +33,7 @@ piper_end_pose_node:
     # Startup/readiness-only tolerance for small zero-offset/gravity sag; motion
     # commands and joint windows still use the nominal limits.
     joint_limit_tolerance_deg: 0.5
-    command_rate: 100.0
+    command_rate: 200.0
     state_rate: 100.0
     installation_pos: 0
     speed_percent: 80
@@ -41,27 +42,56 @@ piper_end_pose_node:
     # MOVE_J startup: after enable, stream zero joint targets, then optionally
     # move to move_j_ready_joints_deg (away from the J2=0/J3=0 hard-limit
     # boundaries) before entering READY. Set all zeros to stay at zero.
-    # Both stages are real motion at speed_percent; timeout/loss of feedback
-    # or enable locks.
     move_j_homing_tolerance_deg: 0.2
     move_j_homing_settle_time: 0.5
     move_j_homing_timeout: 15.0
     # Slight +Z lift (~23.4 mm above zero) to clear the J2=0/J3=0 hard limits.
     move_j_ready_joints_deg: [0.0, 3.0, -5.0, 0.0, 2.0, 0.0]
+
+    # === MIT 重力补偿参数（仅 control_backend:=mit 时生效） ===
+    # 已验证三套负载配置（按需直接改下面 5 个负载字段）：
+    #   1) 裸臂：mit_include_gripper: false, mit_payload_mass_kg: 0.0
+    #   2) 裸臂 + 松灵 500g 夹爪：mit_include_gripper: true, mit_payload_mass_kg: 0.0
+    #   3) 满载（500g 夹爪 + 点昀 Okulo C1，来自 piper_vidu.calib，当前已生效）：
+    #      mit_include_gripper: true, mit_payload_mass_kg: 0.42,
+    #      com_up: 0.0643, com_axial: 0.055, com_lateral: -0.0107
+    # 降噪/降温策略：200 Hz 细化插补 + 低噪 kd + 0.03° 积分死区 + 静止 0.5s 后自动降阻尼/微降刚度待机。
+    mit_kp: [12.0, 16.0, 16.0, 12.0, 15.0, 10.0]
+    mit_kd: [0.4, 0.5, 0.5, 0.4, 0.75, 0.4]
+    mit_ki: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    mit_integral_limit_nm: [0.50, 1.50, 1.50, 0.35, 0.60, 0.35]
+    mit_pos_ki: [1.0, 1.5, 1.5, 1.0, 1.0, 1.0]
+    mit_pos_trim_limit_deg: [1.0, 1.5, 1.5, 1.0, 1.5, 1.0]
+    mit_pos_deadband_deg: 0.03
+    mit_idle_kp_scale: 0.85
+    mit_idle_kd_scale: 0.45
+    mit_include_gripper: true
+    mit_payload_mass_kg: 0.42
+    mit_payload_com_up_m: 0.0643
+    mit_payload_com_axial_m: 0.055
+    mit_payload_com_lateral_m: -0.0107
+    mit_gravity_scale: 1.0
+    mit_joint_torque_scales: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    mit_torque_offsets_nm: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    mit_torque_signs: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    mit_max_torque_nm: [1.5, 8.0, 10.0, 2.5, 3.5, 1.5]
+    mit_ramp_duration_s: 0.5
+    mit_max_entry_drift_deg: 5.0
     command_timeout: 0.3
 piper_joy_pose_node:
   ros__parameters:
     joy_topic: /joy
-    rate: 100.0
+    rate: 200.0
     axes: [2, 0, 1, 3]
     signs: [-1.0, 1.0, -1.0, 1.0]
-    speeds: [100.0, 100.0, 100.0, 20.0]
-    # Soft start to avoid exciting top-heavy payload on J5; crisp release to prevent coasting.
-    accelerations: [70.0, 70.0, 70.0, 40.0]
-    release_accelerations: [600.0, 600.0, 600.0, 300.0]
-    jerks: [220.0, 220.0, 220.0, 120.0]
+    # 1.5x speed baseline: 150 mm/s full-stick (~45 mm/s at --strength 0.3), 30 deg/s RZ.
+    speeds: [150.0, 150.0, 150.0, 30.0]
+    # Soft start to avoid exciting cantilevered payload on J5; crisp release to prevent coasting.
+    accelerations: [105.0, 105.0, 105.0, 60.0]
+    release_accelerations: [900.0, 900.0, 900.0, 450.0]
+    jerks: [330.0, 330.0, 330.0, 180.0]
     release_jerks: [0.0, 0.0, 0.0, 0.0]
-    tracking_lead: 4.5
+    tracking_lead: 6.5
     limit_relative_xyz: false  # B: only RZ uses travel; true restores the ±100 mm window
     travel: [100.0, 100.0, 100.0, 30.0]
     timeout: 0.3

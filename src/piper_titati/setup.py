@@ -24,6 +24,7 @@ setup(
             'piper_end_pose_node = piper_titati.piper_end_pose_node:main',
             'piper_joy_pose_node = piper_titati.piper_joy_pose_node:main',
             'piper_can_observer = piper_titati.piper_can_observer:main',
+            'piper_gravity_calibrator = piper_titati.piper_gravity_calibrator:main',
         ],
     },
 )

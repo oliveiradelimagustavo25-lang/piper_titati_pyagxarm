@@ -19,6 +19,7 @@ from rclpy.qos import qos_profile_sensor_data
 
 from piper_sdk.kinematics import C_PiperForwardKinematics
 from .agx_adapter import AgxAdapter, BASELINE_LIMITS_RAD, FeedbackUnavailable, trace_can_sender
+from .gravity_model import PiperGravityModel, check_gravity_sign_agreement
 from .feedback_health import (
     ALTERNATE_IDS,
     FeedbackHealth,
@@ -58,11 +59,28 @@ JOINT_LIMITS = [
     (-170.0, 170.0),
 ]
 
-# Official MotionCtrl_2 move_mode values used by the two control backends.
+# Official MotionCtrl_2 move_mode values used by the control backends.
 MOVE_P = 0x00
 MOVE_J = 0x01
-CONTROL_BACKENDS = {'move_j': MOVE_J, 'move_p': MOVE_P}
+MOVE_MIT = 0x06
+MIT_MODE_ENABLE = 0xAD
+CONTROL_BACKENDS = {'move_j': MOVE_J, 'move_p': MOVE_P, 'mit': MOVE_MIT}
 DEFAULT_MOVE_J_READY_JOINTS_DEG = [0.0, 3.0, -5.0, 0.0, 2.0, 0.0]
+DEFAULT_MIT_KP = [14.0, 22.0, 22.0, 12.0, 18.0, 10.0]
+DEFAULT_MIT_KD = [0.6, 0.7, 0.7, 0.6, 1.0, 0.6]
+DEFAULT_MIT_KI = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+DEFAULT_MIT_INTEGRAL_LIMIT_NM = [0.50, 1.50, 1.50, 0.35, 0.60, 0.35]
+DEFAULT_MIT_POS_KI = [2.0, 3.5, 3.5, 2.0, 2.0, 2.0]
+DEFAULT_MIT_POS_TRIM_LIMIT_DEG = [1.0, 1.5, 1.5, 1.0, 1.5, 1.0]
+DEFAULT_MIT_POS_DEADBAND_DEG = 0.03
+DEFAULT_MIT_IDLE_KP_SCALE = 0.7
+DEFAULT_MIT_IDLE_KD_SCALE = 0.5
+DEFAULT_MIT_IDLE_DELAY_S = 0.5
+DEFAULT_MIT_MAX_TORQUE_NM = [1.5, 7.0, 8.0, 2.0, 2.5, 1.0]
+DEFAULT_MIT_JOINT_TORQUE_SCALES = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+DEFAULT_MIT_TORQUE_OFFSETS_NM = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+DEFAULT_MIT_RAMP_DURATION_S = 0.6
+DEFAULT_MIT_MAX_ENTRY_DRIFT_DEG = 5.0
 LIMIT_RESPONSE_IDS = frozenset(
     (can_id, joint) for can_id in (0x473, 0x47C) for joint in range(1, 7))
 
@@ -378,12 +396,12 @@ class PiperEndPoseNode(Node):
         self.trajectory_pending = None
         self.trajectory_goal = None
         self.trajectory_cancelled = False
-        if action_name and self.control_backend == 'move_p':
+        if action_name and self.control_backend != 'move_j':
             raise ValueError('trajectory_action is only supported by control_backend=move_j')
         if self.move_j_planner != PLANNER_DIRECT:
-            if self.control_backend != 'move_j':
+            if self.control_backend == 'move_p':
                 raise ValueError(
-                    f'move_j_planner={self.move_j_planner} requires control_backend=move_j')
+                    f'move_j_planner={self.move_j_planner} requires control_backend=move_j or mit')
             if action_name:
                 raise ValueError(
                     f'move_j_planner={self.move_j_planner} is not supported with trajectory_action')
@@ -437,6 +455,76 @@ class PiperEndPoseNode(Node):
         self.move_j_ready_joints_deg = validate_move_j_ready_joints(
             parameter('move_j_ready_joints_deg', list(DEFAULT_MOVE_J_READY_JOINTS_DEG)),
             self.teleop_limits)
+        self.mit_kp = [float(v) for v in parameter('mit_kp', list(DEFAULT_MIT_KP))]
+        self.mit_kd = [float(v) for v in parameter('mit_kd', list(DEFAULT_MIT_KD))]
+        self.mit_ki = [float(v) for v in parameter('mit_ki', list(DEFAULT_MIT_KI))]
+        self.mit_integral_limit_nm = [
+            float(v) for v in parameter(
+                'mit_integral_limit_nm', list(DEFAULT_MIT_INTEGRAL_LIMIT_NM))]
+        self.mit_pos_ki = [
+            float(v) for v in parameter('mit_pos_ki', list(DEFAULT_MIT_POS_KI))]
+        self.mit_pos_trim_limit_deg = [
+            float(v) for v in parameter(
+                'mit_pos_trim_limit_deg', list(DEFAULT_MIT_POS_TRIM_LIMIT_DEG))]
+        self.mit_pos_deadband_deg = float(
+            parameter('mit_pos_deadband_deg', DEFAULT_MIT_POS_DEADBAND_DEG))
+        self.mit_idle_kp_scale = float(
+            parameter('mit_idle_kp_scale', DEFAULT_MIT_IDLE_KP_SCALE))
+        self.mit_idle_kd_scale = float(
+            parameter('mit_idle_kd_scale', DEFAULT_MIT_IDLE_KD_SCALE))
+        self.mit_ramp_duration_s = float(
+            parameter('mit_ramp_duration_s', DEFAULT_MIT_RAMP_DURATION_S))
+        self.mit_max_entry_drift_deg = float(
+            parameter('mit_max_entry_drift_deg', DEFAULT_MIT_MAX_ENTRY_DRIFT_DEG))
+        if (len(self.mit_kp) != 6
+                or any(not math.isfinite(v) or not 0.0 <= v <= 500.0 for v in self.mit_kp)):
+            raise ValueError('mit_kp must contain six values within [0.0, 500.0]')
+        if (len(self.mit_kd) != 6
+                or any(not math.isfinite(v) or not 0.0 <= v <= 5.0 for v in self.mit_kd)):
+            raise ValueError('mit_kd must contain six values within [0.0, 5.0]')
+        if (len(self.mit_ki) != 6
+                or any(not math.isfinite(v) or not 0.0 <= v <= 100.0 for v in self.mit_ki)):
+            raise ValueError('mit_ki must contain six values within [0.0, 100.0]')
+        if (len(self.mit_integral_limit_nm) != 6
+                or any(not math.isfinite(v) or not 0.0 <= v <= 2.0
+                       for v in self.mit_integral_limit_nm)):
+            raise ValueError('mit_integral_limit_nm must contain six values within [0.0, 2.0]')
+        if (len(self.mit_pos_ki) != 6
+                or any(not math.isfinite(v) or not 0.0 <= v <= 20.0 for v in self.mit_pos_ki)):
+            raise ValueError('mit_pos_ki must contain six values within [0.0, 20.0]')
+        if (len(self.mit_pos_trim_limit_deg) != 6
+                or any(not math.isfinite(v) or not 0.0 <= v <= 3.0
+                       for v in self.mit_pos_trim_limit_deg)):
+            raise ValueError('mit_pos_trim_limit_deg must contain six values within [0.0, 3.0]')
+        if (not math.isfinite(self.mit_pos_deadband_deg)
+                or not 0.0 <= self.mit_pos_deadband_deg <= 0.5):
+            raise ValueError('mit_pos_deadband_deg must be within [0.0, 0.5]')
+        if (not math.isfinite(self.mit_idle_kp_scale)
+                or not 0.2 <= self.mit_idle_kp_scale <= 1.0):
+            raise ValueError('mit_idle_kp_scale must be within [0.2, 1.0]')
+        if (not math.isfinite(self.mit_idle_kd_scale)
+                or not 0.1 <= self.mit_idle_kd_scale <= 1.0):
+            raise ValueError('mit_idle_kd_scale must be within [0.1, 1.0]')
+        if (not math.isfinite(self.mit_ramp_duration_s)
+                or not 0.0 <= self.mit_ramp_duration_s <= 5.0):
+            raise ValueError('mit_ramp_duration_s must be within [0.0, 5.0]')
+        if (not math.isfinite(self.mit_max_entry_drift_deg)
+                or not 0.0 < self.mit_max_entry_drift_deg <= 20.0):
+            raise ValueError('mit_max_entry_drift_deg must be within (0.0, 20.0]')
+        self.gravity_model = PiperGravityModel(
+            include_gripper=bool(parameter('mit_include_gripper', False)),
+            payload_mass_kg=parameter('mit_payload_mass_kg', 0.0),
+            com_up_m=parameter('mit_payload_com_up_m', 0.0),
+            com_axial_m=parameter('mit_payload_com_axial_m', 0.0),
+            com_lateral_m=parameter('mit_payload_com_lateral_m', 0.0),
+            scale=parameter('mit_gravity_scale', 1.0),
+            signs=parameter('mit_torque_signs', [1.0] * 6),
+            joint_scales=parameter(
+                'mit_joint_torque_scales', list(DEFAULT_MIT_JOINT_TORQUE_SCALES)),
+            torque_offsets_nm=parameter(
+                'mit_torque_offsets_nm', list(DEFAULT_MIT_TORQUE_OFFSETS_NM)),
+            max_torque_nm=parameter('mit_max_torque_nm', list(DEFAULT_MIT_MAX_TORQUE_NM)),
+        )
 
         for name in ('max_tracking_mm', 'max_tracking_deg', 'max_step_mm', 'max_rotation_deg',
                      'max_joint_step_deg', 'max_joint_lead_deg',
@@ -539,6 +627,13 @@ class PiperEndPoseNode(Node):
         self.homing_started = None
         self.homing_settled_since = None
         self.homing_phase = None
+        self.mit_hold_command = None
+        self.mit_sign_verified = False
+        self.mit_entry_started = None
+        self.mit_integral_torque = [0.0] * 6
+        self.mit_pos_trim_deg = [0.0] * 6
+        self.mit_integral_time = None
+        self.mit_idle_since = None
         self.teleop_state = TeleopState.INACTIVE
 
         # Publishers
@@ -665,6 +760,13 @@ class PiperEndPoseNode(Node):
         self.homing_started = None
         self.homing_settled_since = None
         self.homing_phase = None
+        self.mit_hold_command = None
+        self.mit_sign_verified = False
+        self.mit_entry_started = None
+        self.mit_integral_torque = [0.0] * 6
+        self.mit_pos_trim_deg = [0.0] * 6
+        self.mit_integral_time = None
+        self.mit_idle_since = None
         self.teleop_blocked = True
         self.clear_target()
         if was_ready:
@@ -679,6 +781,8 @@ class PiperEndPoseNode(Node):
         self.homing_started = None
         self.homing_settled_since = None
         self.homing_phase = None
+        self.mit_hold_command = None
+        self.mit_sign_verified = False
         self.clear_target()
         self.ready_pub.publish(Bool(data=False))
         kind = 'feedback unavailable' if isinstance(error, FeedbackUnavailable) else 'control fault'
@@ -770,9 +874,15 @@ class PiperEndPoseNode(Node):
     def use_move_p(self):
         return self.control_backend == 'move_p'
 
+    def use_mit(self):
+        return getattr(self, 'control_backend', 'move_j') == 'mit'
+
+    def expected_move_mode(self):
+        return CONTROL_BACKENDS[getattr(self, 'control_backend', 'move_j')]
+
     def require_control_mode(self, arm_status=None):
         arm = arm_status if arm_status is not None else self.piper.GetArmStatus().arm_status
-        expected = MOVE_P if self.use_move_p() else MOVE_J
+        expected = self.expected_move_mode()
         if (int(arm.ctrl_mode) != 1 or int(arm.mode_feed) != expected
                 or int(arm.teach_status) != 0):
             raise RuntimeError(
@@ -976,14 +1086,160 @@ class PiperEndPoseNode(Node):
             self.last_enable_attempt = now
             self.piper.EnableArm(7, 0x02)
 
+    def verify_mit_gravity_sign(self, joints):
+        high_spd = self.piper.GetArmHighSpdInfoMsgs()
+        measured = [float(getattr(high_spd, f'motor_{i}').torque) for i in range(1, 7)]
+        raw_model = self.gravity_model.raw_torques_deg(joints)
+        t_ff = self.gravity_model.torques_deg(joints)
+        self.get_logger().info(
+            f'MIT gravity check at startup pose: '
+            f'measured_Nm={[round(v, 3) for v in measured]}, '
+            f'raw_model_Nm={[round(v, 3) for v in raw_model]}, '
+            f't_ff_Nm={[round(v, 3) for v in t_ff]}')
+        if self.gravity_model.scale > 0.0:
+            check_gravity_sign_agreement(measured, raw_model)
+            check_gravity_sign_agreement(measured, t_ff)
+
+    def check_mit_hold_drift(self, joints, hold_mdeg, ramp=1.0):
+        max_drift = float(getattr(self, 'mit_max_entry_drift_deg', DEFAULT_MIT_MAX_ENTRY_DRIFT_DEG))
+        hold_deg = [value / 1000.0 for value in hold_mdeg]
+        drift = [j - h for j, h in zip(joints, hold_deg)]
+        worst = max(abs(d) for d in drift)
+        if worst > max_drift:
+            torques = self.gravity_model.torques_deg(hold_deg, ramp=ramp)
+            raise RuntimeError(
+                f'MIT hold drift {worst:.3f} deg exceeded {max_drift:.1f} deg: '
+                f'hold_deg={[round(v, 3) for v in hold_deg]}, '
+                f'measured_deg={[round(v, 3) for v in joints]}, '
+                f'drift_deg={[round(v, 3) for v in drift]}, '
+                f't_ff_Nm={[round(v, 3) for v in torques]}')
+        return drift
+
+    def reset_mit_integral(self):
+        self.mit_integral_torque = [0.0] * 6
+        self.mit_pos_trim_deg = [0.0] * 6
+        self.mit_integral_time = None
+        self.mit_idle_since = None
+
+    def mit_gains_for_hold(self, now, idle=False):
+        """Smoothly relax kp/kd when stationary to cut AC ripple buzz and J5 heat."""
+        if not idle or now is None:
+            self.mit_idle_since = None
+            return self.mit_kp, self.mit_kd
+        if getattr(self, 'mit_idle_since', None) is None:
+            self.mit_idle_since = now
+            return self.mit_kp, self.mit_kd
+        elapsed = max(0.0, now - self.mit_idle_since)
+        if elapsed <= DEFAULT_MIT_IDLE_DELAY_S:
+            return self.mit_kp, self.mit_kd
+        alpha = min(1.0, (elapsed - DEFAULT_MIT_IDLE_DELAY_S) / 0.5)
+        kp_scale = 1.0 - (1.0 - float(getattr(self, 'mit_idle_kp_scale', DEFAULT_MIT_IDLE_KP_SCALE))) * alpha
+        kd_scale = 1.0 - (1.0 - float(getattr(self, 'mit_idle_kd_scale', DEFAULT_MIT_IDLE_KD_SCALE))) * alpha
+        return [v * kp_scale for v in self.mit_kp], [v * kd_scale for v in self.mit_kd]
+
+    def bumpless_mit_handoff(self, previous_hold_mdeg, new_command_mdeg):
+        """Preserve exact motor p_des across a tap rebase so holding torque never drops."""
+        if previous_hold_mdeg is None:
+            return
+        pos_limits = getattr(self, 'mit_pos_trim_limit_deg', None)
+        if pos_limits:
+            pos_trim = getattr(self, 'mit_pos_trim_deg', None)
+            if pos_trim is None or len(pos_trim) != 6:
+                pos_trim = [0.0] * 6
+                self.mit_pos_trim_deg = pos_trim
+            for i in range(6):
+                if pos_limits[i] <= 0.0:
+                    continue
+                delta_deg = (previous_hold_mdeg[i] - new_command_mdeg[i]) / 1000.0
+                pos_trim[i] = max(-pos_limits[i], min(pos_limits[i], pos_trim[i] + delta_deg))
+            return
+        limits = getattr(self, 'mit_integral_limit_nm', None)
+        if not limits:
+            return
+        integral = getattr(self, 'mit_integral_torque', None)
+        if integral is None or len(integral) != 6:
+            integral = [0.0] * 6
+            self.mit_integral_torque = integral
+        for i in range(6):
+            if limits[i] <= 0.0:
+                continue
+            delta_rad = math.radians((previous_hold_mdeg[i] - new_command_mdeg[i]) / 1000.0)
+            updated = integral[i] + self.mit_kp[i] * delta_rad
+            integral[i] = max(-limits[i], min(limits[i], updated))
+
+    def compute_mit_command(self, target_deg, measured_deg, now, ramp=1.0, ki_scale=1.0):
+        """Return (trimmed_p_des_mdeg, feedforward_torques_nm) with outer-loop integral trim."""
+        base_ff = self.gravity_model.torques_deg(target_deg, ramp=ramp)
+        last_time = getattr(self, 'mit_integral_time', None)
+        dt = 0.0 if last_time is None else min(0.05, max(0.0, now - last_time))
+        self.mit_integral_time = now
+
+        pos_ki = getattr(self, 'mit_pos_ki', None)
+        pos_limits = getattr(self, 'mit_pos_trim_limit_deg', None)
+        pos_trim = getattr(self, 'mit_pos_trim_deg', None)
+        if pos_trim is None or len(pos_trim) != 6:
+            pos_trim = [0.0] * 6
+            self.mit_pos_trim_deg = pos_trim
+        deadband = float(getattr(self, 'mit_pos_deadband_deg', DEFAULT_MIT_POS_DEADBAND_DEG))
+        eff_ki = ramp * float(ki_scale)
+        if pos_ki and pos_limits and dt > 0.0 and eff_ki > 0.0:
+            for i in range(6):
+                if pos_ki[i] > 0.0 and pos_limits[i] > 0.0:
+                    err_deg = target_deg[i] - measured_deg[i]
+                    if abs(err_deg) <= deadband:
+                        continue
+                    effective_err = math.copysign(abs(err_deg) - deadband, err_deg)
+                    updated = pos_trim[i] + pos_ki[i] * eff_ki * effective_err * dt
+                    pos_trim[i] = max(-pos_limits[i], min(pos_limits[i], updated))
+        trimmed_mdeg = []
+        for deg, trim, (lo, hi) in zip(target_deg, pos_trim, self.teleop_limits):
+            clamped = max(lo, min(hi, deg + trim))
+            trimmed_mdeg.append(int(round(clamped * 1000.0)))
+
+        ki = getattr(self, 'mit_ki', None)
+        limits = getattr(self, 'mit_integral_limit_nm', None)
+        integral = getattr(self, 'mit_integral_torque', None)
+        if integral is None or len(integral) != 6:
+            integral = [0.0] * 6
+            self.mit_integral_torque = integral
+        if ki and limits and dt > 0.0 and eff_ki > 0.0:
+            for i in range(6):
+                if ki[i] > 0.0 and limits[i] > 0.0:
+                    err_rad = math.radians(target_deg[i] - measured_deg[i])
+                    updated = integral[i] + ki[i] * eff_ki * err_rad * dt
+                    integral[i] = max(-limits[i], min(limits[i], updated))
+        torques = [
+            max(-lim, min(lim, ff + trim))
+            for ff, trim, lim in zip(base_ff, integral, self.gravity_model.max_torque_nm)
+        ]
+        return trimmed_mdeg, torques
+
+    def send_mit_hold(self, hold_mdeg, joints=None, now=None, ramp=1.0, idle=False, ki_scale=1.0):
+        hold_deg = [value / 1000.0 for value in hold_mdeg]
+        validate_joint_angles(hold_deg, self.teleop_limits)
+        if joints is not None and now is not None:
+            p_des_mdeg, torques = self.compute_mit_command(
+                hold_deg, joints, now, ramp=ramp, ki_scale=ki_scale)
+        else:
+            p_des_mdeg = hold_mdeg
+            torques = self.gravity_model.torques_deg(hold_deg, ramp=ramp)
+        kps, kds = self.mit_gains_for_hold(now, idle=idle)
+        self.piper.MitCtrl(p_des_mdeg, [0.0] * 6, kps, kds, torques)
+        return torques
+
     def homing_tick(self):
-        """Stream zero joint targets, then optional ready pose, until settled."""
+        """Stream zero joint targets, optional ready pose, and MIT entry until settled."""
         _, joints, status = self.check_enable_feedback()
         enabled = self.piper.GetArmEnableStatus()
         if len(enabled) != 6:
             raise FeedbackUnavailable('Incomplete drive enable feedback')
         phase = getattr(self, 'homing_phase', None) or 'zero'
-        phase_label = 'ready-pose move' if phase == 'ready' else 'zero homing'
+        phase_label = {
+            'zero': 'zero homing',
+            'ready': 'ready-pose move',
+            'mit_setup': 'MIT mode entry',
+            'mit_settle': 'MIT hold settle',
+        }.get(phase, 'zero homing')
         if not all(enabled):
             raise RuntimeError(f'Motor enable lost during {phase_label}')
         arm = status.arm_status
@@ -997,6 +1253,85 @@ class PiperEndPoseNode(Node):
                 raise RuntimeError(
                     f'{phase_label.capitalize()} timed out after {elapsed:.1f} s: '
                     f'joints_deg={[round(value, 3) for value in joints]}')
+        ready_joints = getattr(self, 'move_j_ready_joints_deg', None) or [0.0] * 6
+        if phase == 'mit_setup':
+            if not getattr(self, 'mit_sign_verified', False):
+                self.verify_mit_gravity_sign(joints)
+                self.mit_sign_verified = True
+            in_mode = control == 1 and int(arm.mode_feed) == MOVE_MIT
+            if not in_mode or now - self.last_move_j_refresh >= .1:
+                self.piper.MotionCtrl_2(
+                    1, MOVE_MIT, 0, MIT_MODE_ENABLE, 0, self.installation_pos)
+                self.last_move_j_refresh = now
+            if not in_mode:
+                return
+            validate_joint_angles(joints, self.teleop_limits)
+            hold_mdeg = [int(round(value * 1000)) for value in joints]
+            ramp_dur = float(getattr(self, 'mit_ramp_duration_s', DEFAULT_MIT_RAMP_DURATION_S))
+            self.mit_hold_command = list(hold_mdeg)
+            self.mit_entry_started = now
+            self.reset_mit_integral()
+            if ramp_dur > 0.0:
+                # Apply full sign-verified gravity feedforward immediately so MOVE_J -> MIT
+                # does not dip, and hold integral frozen briefly before trimming static residual.
+                self.send_mit_hold(hold_mdeg, joints=joints, now=now, ramp=1.0, ki_scale=0.0)
+                self.homing_phase = 'mit_settle'
+                self.homing_started = now
+                self.get_logger().info(
+                    f'MIT mode confirmed; settling hold over {ramp_dur:.2f}s '
+                    f'(hold_deg={[round(v / 1000.0, 3) for v in hold_mdeg]})')
+                return
+            self.send_mit_hold(hold_mdeg, joints=joints, now=now, ramp=1.0)
+            self.teleop_state = TeleopState.READY
+            self.last_joint_command = list(hold_mdeg)
+            self.last_joint_velocity = [0.0] * 6
+            self.last_joint_send_time = now
+            self.reset_joint_planner()
+            self.teleop_blocked = True
+            self.homing_started = None
+            self.homing_settled_since = None
+            self.homing_phase = None
+            self.get_logger().info(
+                f'MIT mode active with gravity compensation; teleoperation ready '
+                f'(joints_deg={[round(value, 3) for value in joints]})')
+            self.ready_pub.publish(Bool(data=True))
+            return
+        if phase == 'mit_settle':
+            if control != 1 or int(arm.mode_feed) != MOVE_MIT:
+                raise RuntimeError('PiPER left CAN MIT during hold settle')
+            ramp_dur = float(getattr(self, 'mit_ramp_duration_s', DEFAULT_MIT_RAMP_DURATION_S))
+            elapsed = max(0.0, now - self.mit_entry_started)
+            # Keep full verified gravity feedforward from frame 1; freeze ki during the
+            # first 0.15 s mode-switch transient so integral never winds up and overshoots.
+            ki_scale = 0.0 if elapsed < 0.15 else min(1.0, (elapsed - 0.15) / max(0.15, ramp_dur - 0.15))
+            drift = self.check_mit_hold_drift(joints, self.mit_hold_command, ramp=1.0)
+            torques = self.send_mit_hold(
+                self.mit_hold_command, joints=joints, now=now, ramp=1.0, ki_scale=ki_scale)
+            if elapsed < ramp_dur:
+                return
+            high_spd = self.piper.GetArmHighSpdInfoMsgs()
+            measured = [float(getattr(high_spd, f'motor_{i}').torque) for i in range(1, 7)]
+            hold_deg = [value / 1000.0 for value in self.mit_hold_command]
+            p_trim = list(getattr(self, 'mit_pos_trim_deg', [0.0] * 6))
+            self.teleop_state = TeleopState.READY
+            self.last_joint_command = list(self.mit_hold_command)
+            self.last_joint_velocity = [0.0] * 6
+            self.last_joint_send_time = now
+            self.reset_joint_planner()
+            self.teleop_blocked = True
+            self.homing_started = None
+            self.homing_settled_since = None
+            self.homing_phase = None
+            self.get_logger().info(
+                f'MIT settled ({elapsed:.2f}s): '
+                f'hold_deg={[round(v, 3) for v in hold_deg]}, '
+                f'settled_deg={[round(v, 3) for v in joints]}, '
+                f'drift_deg={[round(v, 3) for v in drift]}, '
+                f'p_trim_deg={[round(v, 3) for v in p_trim]}, '
+                f't_ff_Nm={[round(v, 3) for v in torques]}, '
+                f'measured_Nm={[round(v, 3) for v in measured]}')
+            self.ready_pub.publish(Bool(data=True))
+            return
         in_mode = control == 1 and int(arm.mode_feed) == MOVE_J
         if not in_mode or now - self.last_move_j_refresh >= .1:
             self.piper.MotionCtrl_2(
@@ -1007,7 +1342,6 @@ class PiperEndPoseNode(Node):
             # controller to report MOVE_J before streaming JointCtrl targets.
             self.homing_settled_since = None
             return
-        ready_joints = getattr(self, 'move_j_ready_joints_deg', None) or [0.0] * 6
         target_deg = ready_joints if phase == 'ready' else [0.0] * 6
         target_mdeg = [int(round(value * 1000)) for value in target_deg]
         self.piper.JointCtrl(*target_mdeg)
@@ -1026,6 +1360,15 @@ class PiperEndPoseNode(Node):
                     return
                 if phase == 'ready':
                     validate_joint_angles(joints, self.teleop_limits)
+                if self.use_mit():
+                    self.homing_phase = 'mit_setup'
+                    self.mit_sign_verified = False
+                    self.homing_started = now
+                    self.homing_settled_since = None
+                    self.last_move_j_refresh = float('-inf')
+                    self.get_logger().info(
+                        'Startup pose settled; verifying static gravity torque and switching to MIT mode')
+                    return
                 self.teleop_state = TeleopState.READY
                 self.last_joint_command = list(target_mdeg)
                 self.last_joint_velocity = [0.0] * 6
@@ -1334,6 +1677,22 @@ class PiperEndPoseNode(Node):
             self.send_window_count = 0
             self.max_send_gap = 0.0
             self.reset_joint_planner()
+            if (self.use_mit() and self.teleop_state is TeleopState.READY
+                    and getattr(self, 'mit_hold_command', None) is not None):
+                try:
+                    if not self.mode_is_fresh():
+                        self.leave_teleop()
+                        return
+                    _, joints, status = self.check_ready()
+                    if self.pause_for_negative_j2(joints, status):
+                        return
+                    self.require_control_mode(status.arm_status)
+                    self.check_mit_hold_drift(joints, self.mit_hold_command, ramp=1.0)
+                    self.send_mit_hold(
+                        self.mit_hold_command, joints=joints, now=time.monotonic(),
+                        ramp=1.0, idle=True)
+                except Exception as exc:
+                    self.latch_fault(exc, 'mit hold')
             return
         if time.monotonic() - self.last_target_time > self.get_parameter('command_timeout').value:
             self.clear_target()
@@ -1411,19 +1770,31 @@ class PiperEndPoseNode(Node):
                         f'{self.max_joint_lead_deg:.3f} deg')
                 # Only refresh the mode that the controller already reports.
                 arm_status = status.arm_status
+                expected_mode = MOVE_MIT if self.use_mit() else MOVE_J
                 if (int(arm_status.ctrl_mode) != 1
-                        or int(arm_status.mode_feed) != MOVE_J
+                        or int(arm_status.mode_feed) != expected_mode
                         or int(arm_status.teach_status) != 0):
-                    raise RuntimeError('PiPER left CAN MOVE_J during teleoperation')
+                    mode_name = 'MIT' if self.use_mit() else 'MOVE_J'
+                    raise RuntimeError(f'PiPER left CAN {mode_name} during teleoperation')
                 angles = [value / 1000 for value in command]
                 if clearance_overtook_plan(angles, self.last_joint_command, joints, window,
                                            self.teleop_limits, self.joint_planner):
                     raise TrackingLeadExceeded(
                         'Feedback overtook Ruckig near joint limit; discarding stale target')
                 validate_joint_angles(angles, window)
-                self.piper.JointCtrl(*command)
+                if self.use_mit():
+                    self.mit_idle_since = None
+                    if self.last_send_time is None and self.mit_hold_command is not None:
+                        self.bumpless_mit_handoff(self.mit_hold_command, command)
+                    # Keep v_des=0 (pure viscous damping -kd*v): 12-bit v_des over [-45, 45] rad/s
+                    # has a coarse 1.26 deg/s quantization step that causes torque knocks at startup.
+                    p_des_mdeg, torques = self.compute_mit_command(angles, joints, now, ramp=1.0)
+                    self.piper.MitCtrl(p_des_mdeg, [0.0] * 6, self.mit_kp, self.mit_kd, torques)
+                    self.mit_hold_command = list(command)
+                else:
+                    self.piper.JointCtrl(*command)
                 self.last_joint_command = command
-                if now - self.last_move_j_refresh >= .1:
+                if not self.use_mit() and now - self.last_move_j_refresh >= .1:
                     self.piper.MotionCtrl_2(1, MOVE_J, self.speed, 0, 0, self.installation_pos)
                     self.last_move_j_refresh = now
                 if self.last_send_time is None:

@@ -18,6 +18,7 @@ BASELINE_LIMITS_RAD = (
     (-1.745, 1.745), (-1.22, 1.22), (-2.09439, 2.09439),
 )
 DRIVERS = range(0x261, 0x267)
+HIGH_SPD = range(0x251, 0x257)
 POSE = range(0x2A2, 0x2A5)
 JOINTS = range(0x2A5, 0x2A8)
 FEEDBACK = frozenset((0x2A1, *DRIVERS, *POSE, *JOINTS))
@@ -38,7 +39,7 @@ def trace_can_sender(send, records, success):
             records.append((started, f'{can_id:#x}', payload, type(exc).__name__))
             raise
         records.append((started, f'{can_id:#x}', payload, str(result)))
-        if 0x151 <= can_id <= 0x157 and result != success:
+        if 0x151 <= can_id <= 0x15F and result != success:
             raise RuntimeError(f'CAN motion send failed at {can_id:#x}: {result}')
         return result
 
@@ -152,8 +153,10 @@ class AgxAdapter:
         self._transmit((0x471,), self.arm.enable, 255)
 
     def MotionCtrl_2(self, ctrl, mode, speed, mit, residence, installation):
-        if ctrl != 1 or mode not in (0, 1) or mit or residence:
-            raise ValueError('Expected CAN MOVE_P or MOVE_J')
+        valid_pos_vel = ctrl == 1 and mode in (0, 1) and not mit and not residence
+        valid_mit = ctrl == 1 and mode == 6 and mit == 0xAD and not residence
+        if not (valid_pos_vel or valid_mit):
+            raise ValueError('Expected CAN MOVE_P, MOVE_J, or MOVE_MIT')
         # Both set_speed_percent and set_installation_pos would send extra 0x151s.
         msg = self.arm._MSG_ModeCtrl(ctrl, mode, speed, mit, residence, installation)
         self._transmit((0x151,), self.arm._send_msg, msg)
@@ -165,6 +168,26 @@ class AgxAdapter:
             raise ValueError('Joint target outside baseline limits')
         self._transmit((0x155, 0x156, 0x157), self.arm.move_j, angles)
 
+    def MitCtrl(self, positions_mdeg, velocities_deg_s, kps, kds, torques_nm):
+        if any(len(vec) != 6 for vec in (
+                positions_mdeg, velocities_deg_s, kps, kds, torques_nm)):
+            raise ValueError('Expected six values for each MIT control vector')
+        angles = [math.radians(v / 1000.) for v in positions_mdeg]
+        if any(not math.isfinite(a) or not lo <= a <= hi
+               for a, (lo, hi) in zip(angles, BASELINE_LIMITS_RAD)):
+            raise ValueError('MIT joint target outside baseline limits')
+        for j, (angle, vel_deg_s, kp, kd, t_ff) in enumerate(
+                zip(angles, velocities_deg_s, kps, kds, torques_nm), 1):
+            v_rad_s = math.radians(float(vel_deg_s))
+            kp_f, kd_f, t_f = float(kp), float(kd), float(t_ff)
+            if (not all(math.isfinite(x) for x in (v_rad_s, kp_f, kd_f, t_f))
+                    or not 0.0 <= kp_f <= 500.0 or not 0.0 <= kd_f <= 5.0
+                    or abs(v_rad_s) > 45.0):
+                raise ValueError(f'MIT parameters out of range on J{j}')
+            self._transmit(
+                (0x15A + j - 1,), self.arm.move_mit,
+                j, angle, v_rad_s, kp_f, kd_f, t_f)
+
     def EndPoseCtrl(self, *values):
         if len(values) != 6 or any(abs(v) > limit for v, limit in
                                    zip(values[3:], (180000, 90000, 180000))):
@@ -174,13 +197,15 @@ class AgxAdapter:
 
     def _receive(self, frame):
         # The SDK updates cached objects in place, even for partial groups.
-        if (frame.arbitration_id not in FEEDBACK or frame.is_extended_id
-                or frame.is_error_frame or frame.is_remote_frame or frame.is_fd
+        can_id = frame.arbitration_id
+        if ((can_id not in FEEDBACK and can_id not in HIGH_SPD)
+                or frame.is_extended_id or frame.is_error_frame
+                or frame.is_remote_frame or frame.is_fd
                 or frame.dlc != 8 or len(frame.data) != 8):
             return
         with self._lock:
             self._parse(frame)
-            self._stamps[frame.arbitration_id] = frame.timestamp
+            self._stamps[can_id] = frame.timestamp
 
     def _stamp(self, ids, timeout=.5):
         # python-can SocketCAN timestamps are wall-clock seconds. A separate
@@ -200,6 +225,20 @@ class AgxAdapter:
                 ctrl_mode=s.ctrl_mode, arm_status=s.arm_status, mode_feed=s.mode_feedback,
                 teach_status=s.teach_status, motion_status=s.motion_status,
                 trajectory_num=s.trajectory_num, err_code=s.err_code, err_status=copy(s.err_status)))
+
+    def GetArmHighSpdInfoMsgs(self):
+        with self._lock:
+            stamp = self._stamp(HIGH_SPD, 1.)
+            result = NS(time_stamp=stamp)
+            for i, can_id in enumerate(HIGH_SPD, 1):
+                state = self.arm.get_motor_states(i)
+                if state is None:
+                    raise FeedbackUnavailable(f'Missing high-speed motor {i} feedback')
+                m = state.msg
+                setattr(result, f'motor_{i}', NS(
+                    can_id=can_id, position=m.position, velocity=m.velocity,
+                    current=m.current, torque=m.torque))
+            return result
 
     def GetArmLowSpdInfoMsgs(self):
         with self._lock:
