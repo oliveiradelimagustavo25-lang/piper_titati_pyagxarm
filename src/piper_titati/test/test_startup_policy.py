@@ -109,16 +109,26 @@ def make_planner_node_init(monkeypatch, overrides):
 
 
 def test_ruckig_planner_requires_move_j_without_trajectory_before_sdk(monkeypatch):
-    for overrides in (
-        {'control_enabled': True, 'control_backend': 'move_p',
-         'move_j_planner': 'ruckig_velocity'},
-        {'control_enabled': True, 'trajectory_action': '/joint_trajectory',
-         'move_j_planner': 'ruckig_velocity'},
-    ):
-        sdk = make_planner_node_init(monkeypatch, overrides)
-        with pytest.raises(ValueError, match='move_j_planner'):
-            piper_end_pose_node.PiperEndPoseNode()
-        sdk.assert_not_called()
+    for planner in ('ruckig_velocity', 'ruckig_position'):
+        for overrides in (
+            {'control_enabled': True, 'control_backend': 'move_p',
+             'move_j_planner': planner},
+            {'control_enabled': True, 'trajectory_action': '/joint_trajectory',
+             'move_j_planner': planner},
+        ):
+            sdk = make_planner_node_init(monkeypatch, overrides)
+            with pytest.raises(ValueError, match='move_j_planner'):
+                piper_end_pose_node.PiperEndPoseNode()
+            sdk.assert_not_called()
+
+    sdk = make_planner_node_init(monkeypatch, {
+        'control_enabled': True,
+        'move_j_planner': 'ruckig_position',
+        'ruckig_synchronization': 'bogus',
+    })
+    with pytest.raises(ValueError, match='ruckig_synchronization'):
+        piper_end_pose_node.PiperEndPoseNode()
+    sdk.assert_not_called()
 
 
 def test_direct_control_is_disallowed_before_sdk_construction(monkeypatch):
@@ -158,6 +168,50 @@ def test_default_installation_pos_is_zero(monkeypatch):
     with pytest.raises(ValueError, match='speed_percent'):
         piper_end_pose_node.PiperEndPoseNode()
     assert declared['installation_pos'] == 0
+    assert declared['move_j_ready_joints_deg'] == [0.0, 3.0, -5.0, 0.0, 2.0, 0.0]
+    sdk.assert_not_called()
+
+
+def test_ready_pose_config_and_validation_before_sdk(monkeypatch):
+    import yaml
+
+    config_path = Path(__file__).resolve().parents[1] / 'config' / 'teleop.yaml'
+    config = yaml.safe_load(config_path.read_text())
+    end_params = config['piper_end_pose_node']['ros__parameters']
+    joy_params = config['piper_joy_pose_node']['ros__parameters']
+    assert end_params['move_j_ready_joints_deg'] == [
+        0.0, 3.0, -5.0, 0.0, 2.0, 0.0,
+    ]
+    assert end_params['command_rate'] == 100.0
+    assert end_params['state_rate'] == 100.0
+    assert joy_params['rate'] == 100.0
+    assert joy_params['tracking_lead'] < end_params['max_tracking_mm']
+
+    for bad_pose in (
+        [0.0, 20.0],
+        [0.0, 20.0, -30.0, 0.0, 10.0, float('nan')],
+        [0.0, True, -30.0, 0.0, 10.0, 0.0],
+        [0.0, 0.0, -10.0, 0.0, 0.0, 0.0],   # J2 sits on 0 deg hard limit
+        [0.0, 20.0, 0.0, 0.0, 10.0, 0.0],   # J3 sits on 0 deg hard limit
+        [0.0, 190.0, -30.0, 0.0, 10.0, 0.0],
+        [0.0, 20.0, -30.0, 0.0, 10.0, 125.0],  # outside baseline J6 limit
+    ):
+        sdk = make_planner_node_init(monkeypatch, {
+            'control_enabled': True,
+            'move_j_ready_joints_deg': bad_pose,
+        })
+        with pytest.raises(ValueError, match='move_j_ready_joints_deg'):
+            piper_end_pose_node.PiperEndPoseNode()
+        sdk.assert_not_called()
+
+    # All-zero remains valid to disable the post-homing ready-pose stage.
+    sdk = make_planner_node_init(monkeypatch, {
+        'control_enabled': True,
+        'speed_percent': 101,
+        'move_j_ready_joints_deg': [0.0] * 6,
+    })
+    with pytest.raises(ValueError, match='speed_percent'):
+        piper_end_pose_node.PiperEndPoseNode()
     sdk.assert_not_called()
 
 

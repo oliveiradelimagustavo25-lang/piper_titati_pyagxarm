@@ -2,12 +2,28 @@
 import math
 from typing import NamedTuple
 
-from ruckig import ControlInterface, InputParameter, OutputParameter, Result, Ruckig
+from ruckig import (
+    ControlInterface,
+    DurationDiscretization,
+    InputParameter,
+    OutputParameter,
+    Result,
+    Ruckig,
+    Synchronization,
+)
 
 
 DIRECT = 'direct'
 RUCKIG_VELOCITY = 'ruckig_velocity'
-PLANNER_CHOICES = (DIRECT, RUCKIG_VELOCITY)
+RUCKIG_POSITION = 'ruckig_position'
+PLANNER_CHOICES = (DIRECT, RUCKIG_VELOCITY, RUCKIG_POSITION)
+SYNCHRONIZATION_MODES = {
+    'time': Synchronization.Time,
+    'time_if_necessary': Synchronization.TimeIfNecessary,
+    'phase': Synchronization.Phase,
+    'none': Synchronization.No,
+}
+DEFAULT_SYNCHRONIZATION = 'time'
 TARGET_STOP_MARGIN_DEG = 0.01
 TRACKING_GAIN_PER_S = 5.0
 
@@ -166,7 +182,8 @@ class RuckigVelocityJointPlanner:
     target velocities are clamped here before every update.
     """
 
-    def __init__(self, max_velocity, max_acceleration, max_jerk, dt):
+    def __init__(self, max_velocity, max_acceleration, max_jerk, dt,
+                 synchronization=DEFAULT_SYNCHRONIZATION):
         self.max_velocity = validate_limit_vector(
             'ruckig_max_velocity_deg_s', max_velocity)
         self.max_acceleration = validate_limit_vector(
@@ -175,10 +192,16 @@ class RuckigVelocityJointPlanner:
             'ruckig_max_jerk_deg_s3', max_jerk)
         if isinstance(dt, bool) or not math.isfinite(float(dt)) or float(dt) <= 0:
             raise PlannerConfigurationError('Planner dt must be finite and positive')
+        if synchronization not in SYNCHRONIZATION_MODES:
+            raise PlannerConfigurationError(
+                f'Unknown ruckig_synchronization: {synchronization!r}')
         self.dt = float(dt)
+        self.synchronization = synchronization
         self._otg = Ruckig(6, self.dt)
         self._input = InputParameter(6)
         self._input.control_interface = ControlInterface.Velocity
+        self._input.synchronization = SYNCHRONIZATION_MODES[synchronization]
+        self._input.duration_discretization = DurationDiscretization.Continuous
         self._input.target_acceleration = [0.0] * 6
         self._input.max_velocity = list(self.max_velocity)
         self._input.max_acceleration = list(self.max_acceleration)
@@ -226,6 +249,104 @@ class RuckigVelocityJointPlanner:
         result = self._otg.update(inp, self._output)
         if result != Result.Working and result != Result.Finished:
             raise PlannerSafetyError(f'Ruckig velocity update failed: {result}')
+
+        position = [float(v) for v in self._output.new_position]
+        velocity = [float(v) for v in self._output.new_velocity]
+        acceleration = [float(a) for a in self._output.new_acceleration]
+        for i in range(6):
+            if (not math.isfinite(position[i]) or not math.isfinite(velocity[i])
+                    or not math.isfinite(acceleration[i])):
+                raise PlannerSafetyError('Ruckig returned a non-finite state')
+            if abs(velocity[i]) > self.max_velocity[i] + 1e-3:
+                raise PlannerSafetyError(
+                    f'Ruckig J{i + 1} velocity {velocity[i]:.3f} deg/s exceeds '
+                    f'limit {self.max_velocity[i]:.3f} deg/s')
+            if abs(acceleration[i]) > self.max_acceleration[i] + 1e-3:
+                raise PlannerSafetyError(
+                    f'Ruckig J{i + 1} acceleration {acceleration[i]:.3f} deg/s^2 '
+                    f'exceeds limit {self.max_acceleration[i]:.3f} deg/s^2')
+            if (abs(acceleration[i] - self.acceleration[i])
+                    > self.max_jerk[i] * self.dt + 1e-3):
+                raise PlannerSafetyError(
+                    f'Ruckig J{i + 1} jerk exceeds {self.max_jerk[i]:.3f} deg/s^3')
+
+        self.position = tuple(position)
+        self.velocity = tuple(velocity)
+        self.acceleration = tuple(acceleration)
+        return PlannedJointState(self.position, self.velocity, self.acceleration)
+
+
+class RuckigPositionJointPlanner:
+    """Persistent six-joint Ruckig Position controller for continuous teleop.
+
+    Uses Ruckig's native Position control interface with Continuous duration
+    discretization so velocity, acceleration and jerk limits are enforced
+    directly without discrete duration-rounding ripple. Every step plans a
+    jerk-limited trajectory ending at zero velocity inside the safe window.
+    """
+
+    def __init__(self, max_velocity, max_acceleration, max_jerk, dt,
+                 synchronization=DEFAULT_SYNCHRONIZATION):
+        self.max_velocity = validate_limit_vector(
+            'ruckig_max_velocity_deg_s', max_velocity)
+        self.max_acceleration = validate_limit_vector(
+            'ruckig_max_acceleration_deg_s2', max_acceleration)
+        self.max_jerk = validate_limit_vector(
+            'ruckig_max_jerk_deg_s3', max_jerk)
+        if isinstance(dt, bool) or not math.isfinite(float(dt)) or float(dt) <= 0:
+            raise PlannerConfigurationError('Planner dt must be finite and positive')
+        if synchronization not in SYNCHRONIZATION_MODES:
+            raise PlannerConfigurationError(
+                f'Unknown ruckig_synchronization: {synchronization!r}')
+        self.dt = float(dt)
+        self.synchronization = synchronization
+        self._otg = Ruckig(6, self.dt)
+        self._input = InputParameter(6)
+        self._input.control_interface = ControlInterface.Position
+        self._input.synchronization = SYNCHRONIZATION_MODES[synchronization]
+        self._input.duration_discretization = DurationDiscretization.Continuous
+        self._input.target_velocity = [0.0] * 6
+        self._input.target_acceleration = [0.0] * 6
+        self._input.max_velocity = list(self.max_velocity)
+        self._input.max_acceleration = list(self.max_acceleration)
+        self._input.max_jerk = list(self.max_jerk)
+        self._output = OutputParameter(6)
+        self.position = None
+        self.velocity = None
+        self.acceleration = None
+
+    def reset(self):
+        self._otg.reset()
+        self.position = None
+        self.velocity = None
+        self.acceleration = None
+
+    def step(self, target_position, measured_position, safe_lower, safe_upper):
+        target = _six_finite('target_position', target_position)
+        measured = _six_finite('measured_position', measured_position)
+        lower = _six_finite('safe_lower', safe_lower)
+        upper = _six_finite('safe_upper', safe_upper)
+        for i in range(6):
+            if lower[i] > upper[i]:
+                raise PlannerSafetyError(f'Planner window is empty on J{i + 1}')
+        if self.position is None:
+            self.position = tuple(measured)
+            self.velocity = (0.0,) * 6
+            self.acceleration = (0.0,) * 6
+        if self.velocity is None or self.acceleration is None:
+            raise PlannerSafetyError('Incomplete Ruckig state')
+
+        clamped_target = [
+            min(max(t, lo), hi) for t, lo, hi in zip(target, lower, upper)]
+
+        inp = self._input
+        inp.current_position = list(self.position)
+        inp.current_velocity = list(self.velocity)
+        inp.current_acceleration = list(self.acceleration)
+        inp.target_position = clamped_target
+        result = self._otg.update(inp, self._output)
+        if result != Result.Working and result != Result.Finished:
+            raise PlannerSafetyError(f'Ruckig position update failed: {result}')
 
         position = [float(v) for v in self._output.new_position]
         velocity = [float(v) for v in self._output.new_velocity]

@@ -37,8 +37,11 @@ from .piper_joy_pose_node import (
 )
 from .runtime_paths import acquire_interface_lock, write_state_record
 from .ruckig_joint_planner import (
+    DEFAULT_SYNCHRONIZATION as PLANNER_DEFAULT_SYNC,
     DIRECT as PLANNER_DIRECT,
     PLANNER_CHOICES,
+    RUCKIG_POSITION as PLANNER_RUCKIG_POSITION,
+    RuckigPositionJointPlanner,
     RuckigVelocityJointPlanner,
     safe_joint_window,
 )
@@ -59,6 +62,7 @@ JOINT_LIMITS = [
 MOVE_P = 0x00
 MOVE_J = 0x01
 CONTROL_BACKENDS = {'move_j': MOVE_J, 'move_p': MOVE_P}
+DEFAULT_MOVE_J_READY_JOINTS_DEG = [0.0, 3.0, -5.0, 0.0, 2.0, 0.0]
 LIMIT_RESPONSE_IDS = frozenset(
     (can_id, joint) for can_id in (0x473, 0x47C) for joint in range(1, 7))
 
@@ -154,6 +158,34 @@ def validate_joint_angles(joints, limits=JOINT_LIMITS, margin=0.0, tolerance=0.0
     ]
     if violations:
         raise RuntimeError('Joint feedback outside configured limits: ' + '; '.join(violations))
+
+
+def validate_move_j_ready_joints(values, limits):
+    """Validate optional MOVE_J post-homing ready pose (all-zero disables stage 2)."""
+    if (isinstance(values, (str, bytes))
+            or not hasattr(values, '__len__') or len(values) != 6):
+        raise ValueError('move_j_ready_joints_deg must contain six values')
+    joints = []
+    for value in values:
+        if isinstance(value, bool):
+            raise ValueError('move_j_ready_joints_deg values must be finite numbers')
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                'move_j_ready_joints_deg values must be finite numbers') from exc
+        if not math.isfinite(numeric):
+            raise ValueError('move_j_ready_joints_deg values must be finite numbers')
+        joints.append(numeric)
+    if all(angle == 0.0 for angle in joints):
+        return joints
+    try:
+        validate_joint_angles(joints, limits, margin=0.5)
+    except RuntimeError as exc:
+        raise ValueError(
+            f'move_j_ready_joints_deg must be all-zero or stay at least 0.5 deg '
+            f'inside teleop limits: {exc}') from exc
+    return joints
 
 
 def max_angular_delta(values, other):
@@ -287,6 +319,41 @@ def predict_joint_target(fk, joints, measured, goal):
     return q + ik_step(fk, q, origin, measured, goal)
 
 
+def reference_joint_target(fk, reference_joints, joints, measured, goal, limits,
+                           fk_mismatch_mm=2.0, fk_mismatch_deg=2.0, window=None):
+    """Differential-IK joint target about the continuous planner reference state.
+
+    Still verifies FK consistency against live measured feedback and bounds the
+    result inside the feedback-based joint command window, while avoiding the
+    0.5 deg delayed-feedback cap that throttles continuous Ruckig motion.
+    """
+    q_measured = np.array(joints, dtype=float)
+    origin_measured = fk_pose(fk, q_measured)
+    mismatch = pose_delta(origin_measured, measured)
+    if (np.linalg.norm(mismatch[:3]) > fk_mismatch_mm
+            or np.linalg.norm(mismatch[3:]) > fk_mismatch_deg):
+        raise RuntimeError(
+            f'Piper FK disagrees with measured end pose: '
+            f'position_delta={mismatch[:3].tolist()}, '
+            f'rotation_delta={mismatch[3:].tolist()}')
+    q_ref = np.array(reference_joints, dtype=float)
+    origin_ref = fk_pose(fk, q_ref)
+    step = ik_step(fk, q_ref, origin_ref, origin_ref, goal)
+    if window is None:
+        window = joint_command_window(q_measured, limits)
+    scale = 1.0
+    for position, delta, (low, high) in zip(q_ref, step, window):
+        if delta > 0:
+            scale = min(scale, max(0.0, high - position) / delta)
+        elif delta < 0:
+            scale = min(scale, max(0.0, position - low) / (-delta))
+    desired = [
+        min(max(float(pos + scale * delta), low), high)
+        for pos, delta, (low, high) in zip(q_ref, step, window)]
+    validate_joint_angles(desired, limits)
+    return [int(round(value * 1000)) for value in desired]
+
+
 class PiperEndPoseNode(Node):
 
     def __init__(self):
@@ -335,9 +402,11 @@ class PiperEndPoseNode(Node):
         self.move_p_settle_timeout = float(parameter('move_p_settle_timeout', 2.0))
         self.move_p_mode_interval = float(parameter('move_p_mode_interval', 0.0))
         ruckig_limits = (
-            parameter('ruckig_max_velocity_deg_s', [10.0] * 6),
-            parameter('ruckig_max_acceleration_deg_s2', [100.0] * 6),
-            parameter('ruckig_max_jerk_deg_s3', [500.0] * 6))
+            parameter('ruckig_max_velocity_deg_s', [25.0, 25.0, 25.0, 22.0, 22.0, 22.0]),
+            parameter('ruckig_max_acceleration_deg_s2', [55.0, 55.0, 55.0, 40.0, 30.0, 40.0]),
+            parameter('ruckig_max_jerk_deg_s3', [150.0, 150.0, 150.0, 110.0, 75.0, 110.0]))
+        self.ruckig_synchronization = str(
+            parameter('ruckig_synchronization', PLANNER_DEFAULT_SYNC))
         self.joint_margin_guard_deg = float(parameter('joint_margin_guard_deg', 0.0))
         self.joint_limit_tolerance_deg = float(
             parameter('joint_limit_tolerance_deg', 0.0))
@@ -363,6 +432,11 @@ class PiperEndPoseNode(Node):
         self.move_j_homing_settle_time = float(
             parameter('move_j_homing_settle_time', 0.5))
         self.move_j_homing_timeout = float(parameter('move_j_homing_timeout', 15.0))
+        self.teleop_limits = [(max(lo, math.degrees(a)), min(hi, math.degrees(b)))
+                              for (lo, hi), (a, b) in zip(JOINT_LIMITS, BASELINE_LIMITS_RAD)]
+        self.move_j_ready_joints_deg = validate_move_j_ready_joints(
+            parameter('move_j_ready_joints_deg', list(DEFAULT_MOVE_J_READY_JOINTS_DEG)),
+            self.teleop_limits)
 
         for name in ('max_tracking_mm', 'max_tracking_deg', 'max_step_mm', 'max_rotation_deg',
                      'max_joint_step_deg', 'max_joint_lead_deg',
@@ -406,10 +480,16 @@ class PiperEndPoseNode(Node):
         self.joint_planner = None
         planner_description = None
         if self.move_j_planner != PLANNER_DIRECT:
-            self.joint_planner = RuckigVelocityJointPlanner(
-                *ruckig_limits, self.planner_dt)
+            planner_cls = (
+                RuckigPositionJointPlanner
+                if self.move_j_planner == PLANNER_RUCKIG_POSITION
+                else RuckigVelocityJointPlanner)
+            self.joint_planner = planner_cls(
+                *ruckig_limits, self.planner_dt,
+                synchronization=self.ruckig_synchronization)
             planner_description = (
                 f'MOVE_J planner={self.move_j_planner}, dt={self.planner_dt:.4f}s, '
+                f'sync={self.joint_planner.synchronization}, '
                 f'max_velocity={self.joint_planner.max_velocity}, '
                 f'max_acceleration={self.joint_planner.max_acceleration}, '
                 f'max_jerk={self.joint_planner.max_jerk}')
@@ -419,8 +499,6 @@ class PiperEndPoseNode(Node):
         self.can_tx_trace = deque(maxlen=1024)
         self.piper = AgxAdapter(self.can_name, self.can_tx_trace)
         self.fk = C_PiperForwardKinematics(1)
-        self.teleop_limits = [(max(lo, math.degrees(a)), min(hi, math.degrees(b)))
-                              for (lo, hi), (a, b) in zip(JOINT_LIMITS, BASELINE_LIMITS_RAD)]
         self.feedback_health = FeedbackHealth(self.can_name)
         self.feedback_fault_kinds = set()
         self.had_standard_feedback = False
@@ -460,6 +538,7 @@ class PiperEndPoseNode(Node):
         self.last_enable_attempt = float('-inf')
         self.homing_started = None
         self.homing_settled_since = None
+        self.homing_phase = None
         self.teleop_state = TeleopState.INACTIVE
 
         # Publishers
@@ -585,6 +664,7 @@ class PiperEndPoseNode(Node):
             self.teleop_state = TeleopState.INACTIVE
         self.homing_started = None
         self.homing_settled_since = None
+        self.homing_phase = None
         self.teleop_blocked = True
         self.clear_target()
         if was_ready:
@@ -598,6 +678,7 @@ class PiperEndPoseNode(Node):
         self.teleop_blocked = True
         self.homing_started = None
         self.homing_settled_since = None
+        self.homing_phase = None
         self.clear_target()
         self.ready_pub.publish(Bool(data=False))
         kind = 'feedback unavailable' if isinstance(error, FeedbackUnavailable) else 'control fault'
@@ -876,6 +957,7 @@ class PiperEndPoseNode(Node):
                 return
             if self.teleop_state is TeleopState.WAITING:
                 self.teleop_state = TeleopState.HOMING
+                self.homing_phase = 'zero'
                 self.homing_started = now
                 self.homing_settled_since = None
                 self.last_move_j_refresh = float('-inf')
@@ -895,13 +977,15 @@ class PiperEndPoseNode(Node):
             self.piper.EnableArm(7, 0x02)
 
     def homing_tick(self):
-        """Stream zero joint targets after enable until feedback settles at zero."""
+        """Stream zero joint targets, then optional ready pose, until settled."""
         _, joints, status = self.check_enable_feedback()
         enabled = self.piper.GetArmEnableStatus()
         if len(enabled) != 6:
             raise FeedbackUnavailable('Incomplete drive enable feedback')
+        phase = getattr(self, 'homing_phase', None) or 'zero'
+        phase_label = 'ready-pose move' if phase == 'ready' else 'zero homing'
         if not all(enabled):
-            raise RuntimeError('Motor enable lost during zero homing')
+            raise RuntimeError(f'Motor enable lost during {phase_label}')
         arm = status.arm_status
         control = int(arm.ctrl_mode)
         if control not in (0, 1) or int(arm.teach_status) != 0:
@@ -911,7 +995,7 @@ class PiperEndPoseNode(Node):
             elapsed = now - self.homing_started
             if elapsed > self.move_j_homing_timeout:
                 raise RuntimeError(
-                    f'Zero homing timed out after {elapsed:.1f} s: '
+                    f'{phase_label.capitalize()} timed out after {elapsed:.1f} s: '
                     f'joints_deg={[round(value, 3) for value in joints]}')
         in_mode = control == 1 and int(arm.mode_feed) == MOVE_J
         if not in_mode or now - self.last_move_j_refresh >= .1:
@@ -923,20 +1007,37 @@ class PiperEndPoseNode(Node):
             # controller to report MOVE_J before streaming JointCtrl targets.
             self.homing_settled_since = None
             return
-        self.piper.JointCtrl(0, 0, 0, 0, 0, 0)
-        if all(abs(value) <= self.move_j_homing_tolerance_deg for value in joints):
+        ready_joints = getattr(self, 'move_j_ready_joints_deg', None) or [0.0] * 6
+        target_deg = ready_joints if phase == 'ready' else [0.0] * 6
+        target_mdeg = [int(round(value * 1000)) for value in target_deg]
+        self.piper.JointCtrl(*target_mdeg)
+        if all(abs(measured - target) <= self.move_j_homing_tolerance_deg
+               for measured, target in zip(joints, target_deg)):
             if self.homing_settled_since is None:
                 self.homing_settled_since = now
             elif now - self.homing_settled_since >= self.move_j_homing_settle_time:
+                if phase == 'zero' and any(angle != 0.0 for angle in ready_joints):
+                    self.homing_phase = 'ready'
+                    self.homing_started = now
+                    self.homing_settled_since = None
+                    self.get_logger().info(
+                        f'Zero homing complete; moving to ready pose '
+                        f'{ready_joints} deg at speed_percent={self.speed}')
+                    return
+                if phase == 'ready':
+                    validate_joint_angles(joints, self.teleop_limits)
                 self.teleop_state = TeleopState.READY
-                self.last_joint_command = [0] * 6
+                self.last_joint_command = list(target_mdeg)
                 self.last_joint_velocity = [0.0] * 6
                 self.last_joint_send_time = now
+                self.reset_joint_planner()
                 self.teleop_blocked = True
                 self.homing_started = None
                 self.homing_settled_since = None
+                self.homing_phase = None
+                done_label = 'Ready pose reached' if phase == 'ready' else 'Zero homing complete'
                 self.get_logger().info(
-                    f'Zero homing complete; teleoperation ready '
+                    f'{done_label}; teleoperation ready '
                     f'(joints_deg={[round(value, 3) for value in joints]})')
                 self.ready_pub.publish(Bool(data=True))
                 return
@@ -1261,11 +1362,23 @@ class PiperEndPoseNode(Node):
                               self.max_rotation_deg, self.get_parameter('max_tracking_mm').value + .001,
                               self.get_parameter('max_tracking_deg').value + .0005)
             window = joint_command_window(joints, self.teleop_limits)
-            joint_command = teleop_joint_step(
-                self.fk, joints, measured, goal, self.teleop_limits, self.last_joint_command,
-                max_step_deg=self.max_joint_step_deg, max_lead_deg=self.max_joint_lead_deg,
-                fk_mismatch_mm=self.fk_mismatch_mm, fk_mismatch_deg=self.fk_mismatch_deg,
-                window=window)
+            now = time.monotonic()
+            if isinstance(self.joint_planner, RuckigPositionJointPlanner):
+                if (self.last_planner_time is not None
+                        and not 1e-3 <= now - self.last_planner_time <= 0.2):
+                    self.joint_planner.reset()
+                ref_joints = (list(self.joint_planner.position)
+                              if self.joint_planner.position is not None else joints)
+                joint_command = reference_joint_target(
+                    self.fk, ref_joints, joints, measured, goal, self.teleop_limits,
+                    fk_mismatch_mm=self.fk_mismatch_mm,
+                    fk_mismatch_deg=self.fk_mismatch_deg, window=window)
+            else:
+                joint_command = teleop_joint_step(
+                    self.fk, joints, measured, goal, self.teleop_limits, self.last_joint_command,
+                    max_step_deg=self.max_joint_step_deg, max_lead_deg=self.max_joint_lead_deg,
+                    fk_mismatch_mm=self.fk_mismatch_mm, fk_mismatch_deg=self.fk_mismatch_deg,
+                    window=window)
             if self.last_send_time is None:
                 self.get_logger().info(
                     f'First teleop joint request: measured_deg={joints}, '
@@ -1276,7 +1389,6 @@ class PiperEndPoseNode(Node):
                 self.send_trajectory(joint_command)
                 self.last_joint_command = joint_command
             else:
-                now = time.monotonic()
                 if self.joint_planner is not None:
                     command = self.plan_joint_command(joint_command, joints, window, now)
                     # Inherited velocity or a timing reset can move the output

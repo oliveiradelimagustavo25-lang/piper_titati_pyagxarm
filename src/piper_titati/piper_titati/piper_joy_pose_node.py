@@ -35,10 +35,14 @@ def integrate(target, current, velocity, dt, lower, upper, tracking_lead=TRACKIN
     """Integrate XYZ/RZ target, bounding tracking lead to avoid windup."""
     translation = [goal - actual for goal, actual in zip(target[:3], current[:3])]
     yaw = math.remainder(target[5] - current[5], 360.0)
-    linear_scale = (tracking_scale(math.hypot(*translation), LINEAR_SLOWDOWN_WIDTH, tracking_lead)
+    linear_width = (max(LINEAR_SLOWDOWN_WIDTH, 0.25 * tracking_lead)
+                    if tracking_lead > TRACKING_LEAD else LINEAR_SLOWDOWN_WIDTH)
+    yaw_width = (max(YAW_SLOWDOWN_WIDTH, 0.25 * tracking_lead)
+                 if tracking_lead > TRACKING_LEAD else YAW_SLOWDOWN_WIDTH)
+    linear_scale = (tracking_scale(math.hypot(*translation), linear_width, tracking_lead)
                     if sum(offset * speed for offset, speed in zip(translation, velocity)) > 0
                     else 1.)
-    yaw_scale = tracking_scale(abs(yaw), YAW_SLOWDOWN_WIDTH, tracking_lead) if yaw * velocity[3] > 0 else 1.
+    yaw_scale = tracking_scale(abs(yaw), yaw_width, tracking_lead) if yaw * velocity[3] > 0 else 1.
     bounded_velocity = [speed * linear_scale for speed in velocity[:3]]
     bounded_velocity.append(velocity[3] * yaw_scale)
     candidate = list(target)
@@ -123,6 +127,7 @@ class PiperJoyPoseNode(Node):
             'lower': [0.0, 0.0, 0.0, 0.0],
             'upper': [0.0, 0.0, 0.0, 0.0],
             'deadzone': JOY_DEADZONE, 'timeout': JOY_TIMEOUT, 'tracking_lead': TRACKING_LEAD,
+            'rate': 50.0,
         }
         self.config = {name: self.declare_parameter(name, value).value
                        for name, value in defaults.items()}
@@ -149,6 +154,8 @@ class PiperJoyPoseNode(Node):
             raise ValueError('travel must be positive')
         if not math.isfinite(c['tracking_lead']) or c['tracking_lead'] <= 0:
             raise ValueError('tracking_lead must be positive')
+        if not math.isfinite(c['rate']) or c['rate'] <= 0:
+            raise ValueError('rate must be positive')
         if not self.relative_limits and any(a >= b for a, b in zip(c['lower'], c['upper'])):
             raise ValueError('Configure explicit lower/upper software limits before enabling')
         self.max_axis = max([c['mode_axis'], c['height_axis'], c['idle_axis']]
@@ -171,7 +178,7 @@ class PiperJoyPoseNode(Node):
         self.create_subscription(Bool, '/piper/teleop_target_rejected', self.on_rejected, 1)
         self.stop_publisher = self.create_publisher(Bool, '/piper/teleop_stop', 1)
         self.publisher = self.create_publisher(Float64MultiArray, '/piper/teleop_target_pose_euler', 1)
-        self.create_timer(0.02, self.tick)
+        self.create_timer(1.0 / float(c['rate']), self.tick)
         self.get_logger().info('Piper joystick ready; enabled=' + str(c['enabled']))
 
     def reset_motion(self):
@@ -237,9 +244,10 @@ class PiperJoyPoseNode(Node):
 
     def tick(self):
         now = time.monotonic()
-        dt = min(now - self.tick_time, 0.02)
-        self.tick_time = now
         c = self.config
+        period = 1.0 / float(c.get('rate', 50.0))
+        dt = min(now - self.tick_time, period)
+        self.tick_time = now
         if (not self.active or now - self.joy_time > c['timeout']
                 or now - self.pose_time > c['timeout']):
             if self.active or self.target is not None:

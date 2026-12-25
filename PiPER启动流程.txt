@@ -15,14 +15,14 @@ ip -details -statistics link show can0
 candump -n 20 can0
 确认有 2A1～2A7 标准反馈。无数据按 Ctrl+C 退出；反馈缺失或仅有 3A* 时不要启动控制。
 
-2. 终端 1：低速 MOVE_J + Ruckig（对照原直发方式时将 ruckig_velocity 改为 direct）
+2. 终端 1：低速 MOVE_J + Ruckig Position（对照原方式可将 ruckig_position 改为 ruckig_velocity 或 direct）
 cd ~/piper_tita_pyagxarm
 source /opt/ros/humble/setup.bash
 source install/local_setup.bash
 ros2 launch piper_titati piper.launch.py \
   start_hardware:=true enable_teleop:=true auto_enable_on_mode:=true \
-  control_backend:=move_j move_j_planner:=ruckig_velocity \
-  speed_percent:=20 enable_timeout:=15.0
+  control_backend:=move_j move_j_planner:=ruckig_position \
+  speed_percent:=40 enable_timeout:=15.0
 
 3. 终端 2：键盘控制（只运行一个发布器）
 cd ~/piper_tita_pyagxarm
@@ -34,7 +34,7 @@ python3 tools/keyboard_joy_bridge.py --mode hold --strength 0.3
 python3 tools/keyboard_joy_bridge.py --mode pulse --pulse 0.15 --strength 0.3
 
 4. 操作与退出
-按 m 会自动使能并实际运动回零。保持方向键松开，等终端 1 提示 Zero homing complete; teleoperation ready 后再点动。
+按 m 会自动使能并实际运动回零，随后小幅抬升到就绪姿态（默认 [0, 3, -5, 0, 2, 0]°，约零位上方 +23.4 mm），确认上方无遮挡。保持方向键松开，等终端 1 提示 Ready pose reached; teleoperation ready 后再点动（若将 move_j_ready_joints_deg 设为全零则提示 Zero homing complete; teleoperation ready）。
 hold：先按 Shift 再按住一个方向，松开任一键释放输入。空格或多方向冲突后应全部松开再按。窗口失焦会退档；勿直接重新按 m。
 w/s：±X    a/d：±Y    q/e：±Z    c/z：±RZ
 若提示 J2 motion paused：松开方向键并按空格，等 J2 feedback recovered 后再点动。若提示 Teleop locked，停止测试并检查零位，不要反复进档。

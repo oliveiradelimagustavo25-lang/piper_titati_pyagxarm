@@ -221,6 +221,50 @@ def test_raw_entry_enable_mode_and_settled_homing(receiver, bus, monkeypatch):
                if bus.ids()[i] == 0x151)
 
 
+def test_raw_entry_homing_then_ready_pose_wire_frames(receiver, bus):
+    n = receiver
+    ready_deg = [0.0, 3.0, -5.0, 0.0, 2.0, 0.0]
+    ready_mdeg = (0, 3_000, -5_000, 0, 2_000, 0)
+    n.move_j_ready_joints_deg = ready_deg
+    bus.sample()
+    n.enable_tick()
+    assert n.teleop_state is node.TeleopState.HOMING
+    assert n.homing_phase == 'zero'
+    # Settle at zero (0.5 s: tick 0 sets settled_since=0.0, tick 25 reaches 0.50 s).
+    for tick in range(25):
+        bus.clock = tick * .02
+        n.mode_joy_time = bus.clock
+        bus.sample(joints=(0,) * 6)
+        n.send_command()
+        assert n.teleop_state is node.TeleopState.HOMING
+        assert n.homing_phase == 'zero'
+    bus.clock = .50
+    n.mode_joy_time = bus.clock
+    bus.sample(joints=(0,) * 6)
+    n.send_command()
+    assert n.teleop_state is node.TeleopState.HOMING
+    assert n.homing_phase == 'ready'
+    start = len(bus.frames)
+    # Move and settle at ready pose (tick 26 sets settled_since=0.52, tick 51 reaches 1.02 s).
+    for tick in range(26, 51):
+        bus.clock = tick * .02
+        n.mode_joy_time = bus.clock
+        bus.sample(joints=ready_mdeg)
+        n.send_command()
+        assert n.teleop_state is node.TeleopState.HOMING
+        assert n.homing_phase == 'ready'
+    bus.clock = 1.02
+    n.mode_joy_time = bus.clock
+    bus.sample(joints=ready_mdeg)
+    n.send_command()
+    assert n.teleop_state is node.TeleopState.READY
+    assert n.homing_phase is None
+    assert n.last_joint_command == list(ready_mdeg)
+    ready_frames = [data for can_id, data in bus.frames[start:] if 0x155 <= can_id <= 0x157]
+    assert len(ready_frames) >= 3
+    assert struct.unpack('>6i', b''.join(ready_frames[:3])) == ready_mdeg
+
+
 def test_one_second_ready_direct_order_and_frequency(receiver, bus):
     n = receiver
     n.teleop_state, n.teleop_blocked = node.TeleopState.READY, False

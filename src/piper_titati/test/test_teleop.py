@@ -893,6 +893,92 @@ class TeleopTests(unittest.TestCase):
         node.send_command()
         self.assertIsNone(node.target)
 
+    def test_move_j_homing_transitions_to_ready_pose_and_unlocks_all_directions(self):
+        ready_pose = [0.0, 3.0, -5.0, 0.0, 2.0, 0.0]
+        ready_mdeg = (0, 3000, -5000, 0, 2000, 0)
+        joints = [0.0] * 6
+        status = NS(
+            time_stamp=time.time(),
+            arm_status=NS(ctrl_mode=1, mode_feed=receiver.MOVE_J, teach_status=0))
+        ready, calls = [], []
+        node = fake_receiver(
+            teleop_state=receiver.TeleopState.HOMING,
+            homing_phase='zero',
+            homing_started=time.monotonic(), homing_settled_since=None,
+            last_move_j_refresh=time.monotonic(), mode_is_fresh=lambda: True,
+            move_j_homing_settle_time=.2,
+            move_j_ready_joints_deg=ready_pose,
+            check_enable_feedback=lambda: ([0.] * 6, joints, status),
+            piper=NS(GetArmEnableStatus=lambda: [True] * 6,
+                     MotionCtrl_2=lambda *args: calls.append(('mode', args)),
+                     JointCtrl=lambda *args: calls.append(('joint', args))),
+            ready_pub=NS(publish=lambda msg: ready.append(msg.data)))
+        # Phase 1: settle at zero -> transitions to ready-pose phase, not READY yet.
+        node.send_command()
+        self.assertEqual(calls[-1], ('joint', (0, 0, 0, 0, 0, 0)))
+        node.homing_settled_since = time.monotonic() - .25
+        node.send_command()
+        self.assertIs(node.teleop_state, receiver.TeleopState.HOMING)
+        self.assertEqual(node.homing_phase, 'ready')
+        self.assertIsNone(node.homing_settled_since)
+        self.assertFalse(any(ready))
+        # Phase 2: streams ready pose and stays HOMING until feedback reaches it.
+        node.send_command()
+        self.assertEqual(calls[-1], ('joint', ready_mdeg))
+        self.assertIsNone(node.homing_settled_since)
+        joints[:] = ready_pose
+        node.send_command()
+        self.assertIs(node.teleop_state, receiver.TeleopState.HOMING)
+        self.assertIsNotNone(node.homing_settled_since)
+        node.homing_settled_since = time.monotonic() - .25
+        node.send_command()
+        self.assertIs(node.teleop_state, receiver.TeleopState.READY)
+        self.assertIsNone(node.homing_phase)
+        self.assertTrue(ready[-1])
+        self.assertEqual(node.last_joint_command, list(ready_mdeg))
+        self.assertTrue(node.teleop_blocked)
+
+        # Every teleop direction from the default Ready Pose produces real motion.
+        fk = receiver.C_PiperForwardKinematics(1)
+        origin = receiver.fk_pose(fk, ready_pose)
+        for delta in (
+            [1, 0, 0, 0, 0, 0], [-1, 0, 0, 0, 0, 0],
+            [0, 1, 0, 0, 0, 0], [0, -1, 0, 0, 0, 0],
+            [0, 0, 1, 0, 0, 0], [0, 0, -1, 0, 0, 0],
+            [0, 0, 0, 0, 0, 1], [0, 0, 0, 0, 0, -1],
+        ):
+            goal = [m + d for m, d in zip(origin, delta)]
+            cmd = receiver.teleop_joint_step(
+                fk, ready_pose, origin, goal, receiver.JOINT_LIMITS,
+                previous=list(ready_mdeg))
+            self.assertNotEqual(cmd, list(ready_mdeg))
+
+    def test_move_j_ready_pose_timeout_and_enable_loss_latch_fault(self):
+        status = NS(
+            time_stamp=time.time(),
+            arm_status=NS(ctrl_mode=1, mode_feed=receiver.MOVE_J, teach_status=0))
+        for case, enabled, age in (
+            ('timeout', [True] * 6, 16.0),
+            ('enable', [True] * 5 + [False], 0.0),
+        ):
+            with self.subTest(case=case):
+                node = fake_receiver(
+                    teleop_state=receiver.TeleopState.HOMING,
+                    homing_phase='ready',
+                    homing_started=time.monotonic() - age,
+                    homing_settled_since=None,
+                    last_move_j_refresh=time.monotonic(),
+                    mode_is_fresh=lambda: True,
+                    move_j_ready_joints_deg=[0.0, 20.0, -30.0, 0.0, 10.0, 0.0],
+                    check_enable_feedback=lambda: ([0.] * 6, [0.] * 6, status),
+                    piper=NS(GetArmEnableStatus=lambda: enabled,
+                             MotionCtrl_2=lambda *args: None,
+                             JointCtrl=lambda *args: None))
+                node.send_command()
+                self.assertIs(node.teleop_state, receiver.TeleopState.FAULT)
+                self.assertIsNone(node.homing_phase)
+                self.assertFalse(node.mode_armed)
+
 
 if __name__ == '__main__':
     unittest.main()

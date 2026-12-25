@@ -62,7 +62,7 @@ def generate_launch_description():
         DeclareLaunchArgument('control_backend', default_value='move_j',
                               description='Control backend: move_j or move_p.'),
         DeclareLaunchArgument('move_j_planner', default_value='direct',
-                              description='MOVE_J planner: direct or ruckig_velocity.'),
+                              description='MOVE_J planner: direct, ruckig_velocity, or ruckig_position.'),
         DeclareLaunchArgument('speed_percent', default_value='80',
                               description='Controller speed percentage (0-100).'),
         DeclareLaunchArgument('enable_timeout', default_value='15.0',

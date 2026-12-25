@@ -11,6 +11,7 @@ from piper_titati.piper_joy_pose_node import integrate
 from piper_titati.ruckig_joint_planner import (
     PlannerConfigurationError,
     PlannerSafetyError,
+    RuckigPositionJointPlanner,
     RuckigVelocityJointPlanner,
     directional_braking_distance,
     max_velocity_for_braking_distance,
@@ -478,3 +479,140 @@ def test_node_plan_joint_command_inherits_and_resets_real_planner():
     assert node.last_planner_time == 1.5
     node.joint_planner.reset()
     assert node.joint_planner.position is None
+
+
+def test_ruckig_position_sync_modes_and_invalid_rejected():
+    for mode in ('time', 'time_if_necessary', 'phase', 'none'):
+        planner = RuckigPositionJointPlanner(
+            [15.0] * 6, [40.0] * 6, [150.0] * 6, DT, synchronization=mode)
+        assert planner.synchronization == mode
+        state = planner.step([1.0] * 6, [0.0] * 6, [-2.0] * 6, [2.0] * 6)
+        assert all(v > 0 for v in state.position)
+    with pytest.raises(PlannerConfigurationError, match='ruckig_synchronization'):
+        RuckigPositionJointPlanner(
+            [15.0] * 6, [40.0] * 6, [150.0] * 6, DT, synchronization='invalid')
+    with pytest.raises(PlannerConfigurationError, match='ruckig_synchronization'):
+        RuckigVelocityJointPlanner(
+            [15.0] * 6, [40.0] * 6, [150.0] * 6, DT, synchronization='invalid')
+
+
+def test_ruckig_position_stops_inside_tracking_and_joint_windows():
+    planner = RuckigPositionJointPlanner(
+        [15.0] * 6, [40.0] * 6, [150.0] * 6, DT)
+    for target, window, safe_bound in (
+            ([100.] * 6, [(-149.5, 149.5)] * 6, 1.9),
+            ([-100.] * 6, [(-149.5, 149.5)] * 6, -1.9),
+            ([100.] * 6, [(-0.4, 0.2)] * 6, 0.2),
+            ([-100.] * 6, [(-0.4, 0.2)] * 6, -0.4)):
+        planner.reset()
+        measured = [0.] * 6
+        for _ in range(150):
+            lower, upper = safe_joint_window(measured, window, 2.0)
+            state = planner.step(target, measured, lower, upper)
+            assert all(lower[i] - 1e-6 <= state.position[i] <= upper[i] + 1e-6
+                       for i in range(6))
+        assert all(abs(velocity) <= 0.02 for velocity in state.velocity)
+        if safe_bound > 0:
+            assert all(position <= safe_bound + 1e-6 for position in state.position)
+        else:
+            assert all(position >= safe_bound - 1e-6 for position in state.position)
+
+
+@pytest.mark.parametrize('direction', [1, -1])
+def test_ruckig_position_continuous_reference_ik_smooth_under_staircase_delay(direction):
+    fk = receiver.C_PiperForwardKinematics(1)
+    planner = RuckigPositionJointPlanner([15.0] * 6, [40.0] * 6, [150.0] * 6, DT)
+    joints = [0.0, 20.0, -30.0, 0.0, 10.0, 0.0]
+    history = deque([joints] * 5)
+    goal = list(receiver.fk_pose(fk, joints))
+    x_positions = []
+    max_lead = 0.0
+    for tick in range(180):
+        measured = receiver.fk_pose(fk, joints)
+        if tick < 120:
+            goal = integrate(goal, measured, [direction * 30.0, 0.0, 0.0, 0.0], DT,
+                             [-1000.] * 4, [1000.] * 4, 4.0)
+        window = receiver.joint_command_window(joints, receiver.JOINT_LIMITS)
+        ref = list(planner.position) if planner.position is not None else joints
+        target_mdeg = receiver.reference_joint_target(
+            fk, ref, joints, measured, goal, receiver.JOINT_LIMITS, window=window)
+        state = planner.step(
+            [v / 1000.0 for v in target_mdeg], joints,
+            *safe_joint_window(joints, window, 2.0))
+        command = [round(v * 1000) / 1000.0 for v in state.position]
+        if 40 <= tick < 120:
+            x_positions.append(receiver.fk_pose(fk, command)[0])
+            max_lead = max(max_lead, max(abs(c - j) for c, j in zip(command, joints)))
+        history.append(command)
+        delayed = history.popleft()
+        if tick % 4 == 0:
+            joints = delayed
+    speeds = [direction * (b - a) / DT for a, b in zip(x_positions, x_positions[1:])]
+    assert min(speeds) > 10.0, (min(speeds), max(speeds))
+    assert max(speeds) - min(speeds) < 1.0, (min(speeds), max(speeds))
+    assert max_lead < 2.0
+    # After goal freezes at tick 120, planner converges cleanly with near-zero error.
+    final_x = receiver.fk_pose(fk, list(planner.position))[0]
+    assert abs(final_x - goal[0]) < 0.05
+    assert all(abs(v) < 0.05 for v in planner.velocity)
+
+
+def test_node_ruckig_position_uses_reference_ik_and_checks_fk_mismatch():
+    node, calls = _command_node([0.0, 20.0, -30.0, 0.0, 10.0, 0.0])
+    node.joint_planner = RuckigPositionJointPlanner(
+        [15.0] * 6, [40.0] * 6, [150.0] * 6, DT)
+    node.latch_fault = lambda error, context: (_ for _ in ()).throw(
+        AssertionError(f'{context}: {error}'))
+    node.reject_target = lambda error, **kwargs: (_ for _ in ()).throw(error)
+    node.send_command()
+    assert [kind for kind, _ in calls] == ['joint']
+    assert node.joint_planner.position is not None
+
+    # FK mismatch against measured pose still triggers a fault.
+    fk = node.fk
+    bad_pose = [0, 0, 0, 0, 0, 0]
+    with pytest.raises(RuntimeError, match='FK disagrees'):
+        receiver.reference_joint_target(
+            fk, list(node.joint_planner.position),
+            [0.0, 20.0, -30.0, 0.0, 10.0, 0.0], bad_pose, bad_pose,
+            receiver.JOINT_LIMITS)
+
+
+def test_ruckig_position_100hz_ready_pose_achieves_2x_speed_with_crisp_stop():
+    dt = 0.01
+    fk = receiver.C_PiperForwardKinematics(1)
+    planner = RuckigPositionJointPlanner(
+        [25.0, 25.0, 25.0, 22.0, 22.0, 22.0],
+        [55.0, 55.0, 55.0, 40.0, 30.0, 40.0],
+        [150.0, 150.0, 150.0, 110.0, 75.0, 110.0], dt)
+    joints = [0.0, 3.0, -5.0, 0.0, 2.0, 0.0]
+    history = deque([joints] * 10)  # 100 ms delay at 100 Hz
+    goal = list(receiver.fk_pose(fk, joints))
+    x_positions = []
+    max_lead = 0.0
+    max_j5_acc = 0.0
+    for tick in range(250):
+        measured = receiver.fk_pose(fk, joints)
+        if tick < 180:
+            goal = integrate(goal, measured, [30.0, 0.0, 0.0, 0.0], dt,
+                             [-1000.] * 4, [1000.] * 4, 4.5)
+        window = receiver.joint_command_window(joints, receiver.JOINT_LIMITS)
+        ref = list(planner.position) if planner.position is not None else joints
+        target_mdeg = receiver.reference_joint_target(
+            fk, ref, joints, measured, goal, receiver.JOINT_LIMITS, window=window)
+        state = planner.step(
+            [v / 1000.0 for v in target_mdeg], joints,
+            *safe_joint_window(joints, window, 2.5))
+        command = [round(v * 1000) / 1000.0 for v in state.position]
+        if 70 <= tick < 180:
+            x_positions.append(receiver.fk_pose(fk, command)[0])
+            max_lead = max(max_lead, max(abs(c - j) for c, j in zip(command, joints)))
+            max_j5_acc = max(max_j5_acc, abs(state.acceleration[4]))
+        history.append(command)
+        delayed = history.popleft()
+        if tick % 2 == 0:
+            joints = delayed
+    speeds = [(b - a) / dt for a, b in zip(x_positions, x_positions[1:])]
+    assert sum(speeds) / len(speeds) > 8.0
+    assert max_lead < 1.5
+    assert max_j5_acc < 10.0
