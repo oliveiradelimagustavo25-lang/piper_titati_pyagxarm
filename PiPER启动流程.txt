@@ -1,0 +1,53 @@
+PiPER B 组（pyAgxArm）键盘遥控
+
+启动前：B 组已取消 XYZ 相对行程限制，确认机械臂固定、回零和遥操范围无遮挡、急停可用。不要同时运行 A/B 组或其他控制程序。
+注意：平滑改进仅通过离线测试，未解决 0x3A* 故障。若再次报错，停止操作，确认现场安全，不要直接重新进档。
+
+1. 检查 CAN（重启、拔插 USB-CAN 或报 Network is down 后先查）
+ip -details -statistics link show can0
+
+仅当 can0 为 DOWN 时，执行：
+sudo ip link set can0 type can bitrate 1000000
+sudo ip link set can0 up
+ip -details -statistics link show can0
+
+确认 UP、ERROR-ACTIVE、bitrate 1000000，再检查反馈（需 can-utils）：
+candump -n 20 can0
+确认有 2A1～2A7 标准反馈。无数据按 Ctrl+C 退出；反馈缺失或仅有 3A* 时不要启动控制。
+
+2. 终端 1：低速 MOVE_J + Ruckig（对照原直发方式时将 ruckig_velocity 改为 direct）
+cd ~/piper_tita_pyagxarm
+source /opt/ros/humble/setup.bash
+source install/local_setup.bash
+ros2 launch piper_titati piper.launch.py \
+  start_hardware:=true enable_teleop:=true auto_enable_on_mode:=true \
+  control_backend:=move_j move_j_planner:=ruckig_velocity \
+  speed_percent:=20 enable_timeout:=15.0
+
+3. 终端 2：键盘控制（只运行一个发布器）
+cd ~/piper_tita_pyagxarm
+source /opt/ros/humble/setup.bash
+source install/local_setup.bash
+# B 组桌面按住模式（需 PyQt5，操作弹出的窗口，不是在终端按键）
+python3 tools/keyboard_joy_bridge.py --mode hold --strength 0.3
+# 或 A/B 通用终端点动（二选一）
+python3 tools/keyboard_joy_bridge.py --mode pulse --pulse 0.15 --strength 0.3
+
+4. 操作与退出
+按 m 会自动使能并实际运动回零。保持方向键松开，等终端 1 提示 Zero homing complete; teleoperation ready 后再点动。
+hold：先按 Shift 再按住一个方向，松开任一键释放输入。空格或多方向冲突后应全部松开再按。窗口失焦会退档；勿直接重新按 m。
+w/s：±X    a/d：±Y    q/e：±Z    c/z：±RZ
+若提示 J2 motion paused：松开方向键并按空格，等 J2 feedback recovered 后再点动。若提示 Teleop locked，停止测试并检查零位，不要反复进档。
+松开全部按键并按空格 → 确认停稳 → x 退档 → hold 按 Esc（点动按 Ctrl+C）→ 终端 1 按 Ctrl+C。
+松杆、退档和退出程序都不等于急停或失能。异常运动时立即按现场急停流程处理。
+
+5. 仅遇 3A 异常时手动恢复（不是启动步骤）
+先退出所有控制和键盘程序。失能可能坠落！可靠支撑机械臂及负载，确认周围无人、急停可用、can0 仅连接目标 PiPER。
+cd ~/piper_tita_pyagxarm
+source /opt/ros/humble/setup.bash
+source install/local_setup.bash
+python3 tools/recover_can.py             # 仅检查
+python3 tools/recover_can.py --recover   # 确认安全后按提示输入 RECOVER
+只在完整 3A 且无标准反馈时处理。确认六轴失能后恢复输出臂，不使能、不回零。若中止，勿假定已失能或恢复。
+
+切换 A 组：完全退出 B 组，另开干净终端，改用 ~/piper_tita 和 pulse。hold、恢复脚本仅在 B 组。

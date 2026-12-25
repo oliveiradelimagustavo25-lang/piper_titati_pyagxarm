@@ -1,0 +1,57 @@
+# Baseline parameters migrated from piper_test. The launch controls startup and
+# auto-enable separately. Receiver/joy mode mappings must continue to agree.
+piper_can_observer:
+  ros__parameters:
+    can_name: can0
+piper_end_pose_node:
+  ros__parameters:
+    can_name: can0
+    control_backend: move_j  # move_j: local IK; move_p: official controller IK
+    # MOVE_J only: direct preserves the original path; ruckig_velocity selects
+    # the Ruckig Velocity online joint planner.
+    move_j_planner: direct
+    ruckig_max_velocity_deg_s: [10.0, 10.0, 10.0, 10.0, 10.0, 10.0]
+    ruckig_max_acceleration_deg_s2: [100.0, 100.0, 100.0, 100.0, 100.0, 100.0]
+    ruckig_max_jerk_deg_s3: [500.0, 500.0, 500.0, 500.0, 500.0, 500.0]
+    max_tracking_mm: 5.0
+    max_tracking_deg: 5.0
+    max_joint_step_deg: 0.5
+    max_joint_lead_deg: 2.0
+    max_joint_accel_deg_s2: 160.0
+    max_step_mm: 2.5
+    max_rotation_deg: 1.0
+    fk_mismatch_mm: 6.0
+    fk_mismatch_deg: 6.0
+    move_p_tracking_mm: 2.0
+    move_p_tracking_deg: 2.0
+    move_p_settle_timeout: 2.0
+    # Startup/readiness-only tolerance for small zero-offset/gravity sag; motion
+    # commands and joint windows still use the nominal limits.
+    joint_limit_tolerance_deg: 0.5
+    command_rate: 50.0
+    state_rate: 50.0
+    installation_pos: 0
+    speed_percent: 80
+    trajectory_action: ''
+    enable_timeout: 15.0
+    # MOVE_J startup: after enable, stream zero joint targets and require all
+    # joints within tolerance for settle_time before entering READY. Homing is
+    # real motion at speed_percent; timeout/loss of feedback or enable locks.
+    move_j_homing_tolerance_deg: 0.2
+    move_j_homing_settle_time: 0.5
+    move_j_homing_timeout: 15.0
+    command_timeout: 0.3
+piper_joy_pose_node:
+  ros__parameters:
+    joy_topic: /joy
+    axes: [2, 0, 1, 3]
+    signs: [-1.0, 1.0, -1.0, 1.0]
+    speeds: [100.0, 100.0, 100.0, 20.0]
+    accelerations: [180.0, 180.0, 180.0, 100.0]
+    release_accelerations: [350.0, 350.0, 350.0, 200.0]
+    jerks: [1000.0, 1000.0, 1000.0, 500.0]
+    release_jerks: [1500.0, 1500.0, 1500.0, 800.0]
+    tracking_lead: 4.0
+    limit_relative_xyz: false  # B: only RZ uses travel; true restores the ±100 mm window
+    travel: [100.0, 100.0, 100.0, 30.0]
+    timeout: 0.3
